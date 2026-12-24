@@ -265,7 +265,7 @@ Repo GitHub: `https://github.com/NamhoangAz/tiktok-boost-bot` (nhánh `main`).
 ### Cách C — Render API (tuỳ chọn)
 
 ```powershell
-.\scripts\deploy_render.ps1 -RenderApiKey "rnd_..." -BotToken "9207155242:..." -PanelToken "ma-tu-dat"
+.\scripts\deploy_render.ps1 -RenderApiKey "rnd_..." -BotToken "<BOT_TOKEN_TU_BOTFATHER>" -PanelToken "ma-tu-dat"
 ```
 
 ### Lưu ý quan trọng với Render free
