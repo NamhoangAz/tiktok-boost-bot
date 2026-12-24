@@ -204,6 +204,7 @@ Ví dụ:
 ### Bảng nút cố định — bấm là gửi, không cần gõ lệnh
 
 Sau `/start` (hoặc `/menu`), dưới ô nhập luôn hiện **bảng nút cố định** (ReplyKeyboard, `is_persistent`). Bấm nút nào là Telegram gửi đúng nhãn nút đó; bot tự nhận diện nhãn (kể cả không dấu, vd `them muc tieu`, `quy tac`) và chạy hành động — **không cần gõ lệnh**.
+Gợi ý lệnh khi gõ `/` đã tắt: mỗi lần khởi động bot gọi `deleteMyCommands` (không đăng ký `setMyCommands` nữa); lệnh slash vẫn gõ tay được nếu cần.
 
 | Hàng | Nút | Việc bot làm |
 |---|---|---|
@@ -365,6 +366,7 @@ Dữ liệu sinh ra khi chạy (không commit): `data/accounts.txt`, `data/targe
 |---|---|
 | Bot không trả lời `/start` | Service trên Render có đang chạy không (mở `/healthz` trên URL thật của service); log Render có dòng `[bot] @bufftittot_bot online` không; `BOT_TOKEN` đúng chưa; Telegram ID của bạn có trong `ADMIN_IDS` không (log in `[bot] từ chối user ...` hoặc `[bot] getUpdates lỗi ...`). |
 | Không thấy bảng nút dưới ô nhập | Gõ `/start` hoặc `/menu` một lần để bot gửi lại ReplyKeyboard; kiểm tra đúng chat với `@bufftittot_bot`; nếu chat quá cũ, xoá chat hoặc restart Telegram. |
+| Gõ `/` vẫn hiện danh sách lệnh cũ | Bot đã gọi `deleteMyCommands` khi khởi động (kiểm tra log/khởi động lại service); Telegram client caches — đóng/mở lại chat hoặc restart app. |
 | Bấm nút mà bot không phản hồi | Xem log Render: service có đang ngủ/spin down không, hay `getUpdates` báo lỗi (sai token, trùng polling với tiến trình khác). |
 | Web trả 401 | Nhập đúng `PANEL_TOKEN`; nếu chưa từng đặt env → xem `/panel` trong bot hoặc file `data/panel.json`. |
 | `/set` xong nhưng engine vẫn chạy như cũ | Cần `/stop` rồi `/run` (trừ `/resetusage`). |

@@ -187,7 +187,7 @@ class TelegramBot:
         if not self.token:
             print("[bot] thiếu BOT_TOKEN — không chạy bot", flush=True)
             return
-        self._register_commands()
+        self.call("deleteMyCommands", {})   # tắt gợi ý lệnh khi gõ "/" — chỉ dùng bảng nút
         me = self.call("getMe") or {}
         uname = (me.get("result") or {}).get("username", "?")
         print(f"[bot] @{uname} online · admin={config.ADMIN_IDS}", flush=True)
@@ -221,30 +221,6 @@ class TelegramBot:
             except Exception as e:  # noqa: BLE001
                 print(f"[bot] vòng polling lỗi: {type(e).__name__}: {e}", flush=True)
                 time.sleep(2)
-
-    def _register_commands(self) -> None:
-        cmds = [
-            ("start", "Mở menu điều khiển"),
-            ("help", "Hướng dẫn sử dụng & quy tắc"),
-            ("status", "Trạng thái engine"),
-            ("run", "Chạy engine"),
-            ("stop", "Dừng engine"),
-            ("add", "Thêm mục tiêu (mỗi dòng 1 mục tiêu)"),
-            ("list", "Danh sách mục tiêu"),
-            ("del", "Xoá mục tiêu"),
-            ("acc", "Quản lý tài khoản"),
-            ("rules", "Xem quy tắc"),
-            ("set", "Đổi quy tắc: /set khoá giá_trị"),
-            ("providers", "Bật/tắt web"),
-            ("report", "Báo cáo tiến độ"),
-            ("csv", "Xuất CSV"),
-            ("logs", "Log gần đây"),
-            ("panel", "Bảng điều khiển web"),
-            ("backup", "Sao lưu dữ liệu"),
-            ("restore", "Khôi phục bản sao lưu (.json)"),
-            ("resetusage", "Đặt lại bộ đếm hạn mức hôm nay"),
-        ]
-        self.call("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in cmds]})
 
     # ================= bàn phím / màn hình =================
     def _kb_main(self) -> dict:

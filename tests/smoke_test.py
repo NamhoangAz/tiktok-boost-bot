@@ -711,6 +711,12 @@ check("callback prov:toggle bật lại web", "tikfames" in bot_store.rules.snap
 edits.clear(); answers.clear()
 bot._on_callback({"id": "cb5", "from": admin, "message": {"chat": {"id": 8898990568}, "message_id": 9}, "data": "m:main"})
 check("callback m:main về menu", edits and "TIKTOK BOOST BOT" in edits[-1][2])
+calls.clear()
+bot._stop = True
+bot.run_forever()
+bot._stop = False
+check("run_forever xoá gợi ý lệnh / (deleteMyCommands), không setMyCommands",
+      "deleteMyCommands" in calls and "setMyCommands" not in calls and "getMe" in calls, str(calls))
 tik_core.run = _orig_run_bot   # trả lại run() gốc sau khi xong phần bot
 tik_core.STOP.clear()
 
