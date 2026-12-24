@@ -1,0 +1,21 @@
+# MỖI TÀI KHOẢN LÀ MỘT DÒNG — dòng bắt đầu bằng # là ghi chú.
+# Định dạng: provider|ten|token|cookie|proxy|han_muc_ngay
+#
+# provider  : tikfollowers | tikfames | leofame
+# ten       : duy nhất toàn cục, chỉ [a-z0-9._-], bắt đầu bằng chữ/số, tối đa 24 ký tự
+# token     : x-request-token (tuỳ chọn — trống thì web tự cấp theo phiên)
+# cookie    : cookie phiên (tuỳ chọn)
+# proxy     : http://user:pass@host:port | user:pass@host:port | host:port
+#             | host:port:user:pass (tuỳ chọn — trống thì đi trực tiếp)
+# han_muc   : số request /api/process mỗi ngày cho riêng tài khoản này
+#             (trống = dùng account_daily_cap trong quy tắc, 0 = không giới hạn)
+#
+# Rút gọn được: provider|ten là đủ cho một tài khoản mới.
+# Nạp hàng loạt trong bot:  /acc add <dán nhiều dòng>
+# hoặc nhập trong bảng web → mục "Tài khoản".
+
+# Ví dụ:
+# tikfollowers|tk1|||http://user:pass@1.2.3.4:8000|100
+# tikfollowers|tk1_proxy|token_tu_chon|sessionid=abc...|1.2.3.4:8000|100
+# tikfames|tk2
+# leofame|leo1|||http://user:pass@5.6.7.8:8000

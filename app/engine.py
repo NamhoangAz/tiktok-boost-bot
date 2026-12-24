@@ -1,0 +1,369 @@
+"""Engine — điều phối tik_core chạy nền với nhiều tài khoản, quy tắc và báo cáo.
+
+Mối nối giữa các phần:
+    Store (targets + accounts + rules)
+        -> BoostEngine.start(): dựng client theo web, mỗi tài khoản = 1 Endpoint
+        -> tik_core.run(): worker hot-add mục tiêu mỗi 5 giây từ targets.txt
+        -> usage/state ghi vào Store -> bot Telegram + web panel đọc lại cùng nguồn
+"""
+from __future__ import annotations
+
+import argparse
+import threading
+import time
+
+from . import tik_core
+from .accounts import Account
+from .rules import Rules
+from .store import Store
+
+LEO_DESKTOP_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+)
+
+
+def _reset_core() -> None:
+    tik_core.STOP.clear()
+    tik_core.TASKS.clear()
+    tik_core.TARGET_STATS.clear()
+    tik_core.CLIENTS.clear()
+    tik_core.FL_CACHE.clear()
+    tik_core.LIKE_CACHE.clear()
+    tik_core.VIDEO_META_CACHE.clear()
+    tik_core.STAT_SKIP_UNTIL.clear()
+    tik_core.LOGS.clear()
+    with tik_core.PAUSE_LOCK:
+        tik_core.PROVIDER_PAUSES.clear()
+        for k in tik_core.PROVIDERS:
+            tik_core.PROVIDER_PAUSES[k] = {"until": 0.0, "reason": "", "consec_503": 0, "breaker": 0}
+    tik_core.WORKER_SEM = None
+    tik_core.INFLIGHT_SEM = None
+    tik_core.LIVE_MODE = False
+
+
+def _endpoint_cap(acc: Account, rules: Rules) -> int:
+    return int(acc.daily_cap if acc.daily_cap is not None else rules.account_daily_cap)
+
+
+def _build_client(provider: str, accounts: list[Account], rules: Rules):
+    meta = tik_core.PROVIDERS[provider]
+    if provider == "leofame":
+        cli = tik_core.LeofameTik(proxies=[], pool=max(32, int(rules.workers)))
+        endpoints = []
+        for acc in accounts:
+            ep = tik_core.Endpoint(
+                base="https://leofame.com",
+                token="",
+                cookie=acc.cookie,
+                proxy=acc.proxy or None,
+                pool=32,
+                timeout=25,
+                default_referer="/free-tiktok-followers",
+            )
+            ep.s.headers.update(
+                {
+                    "user-agent": LEO_DESKTOP_UA,
+                    "origin": ep.base,
+                    "referer": ep.base + "/free-tiktok-views",
+                }
+            )
+            ep.s.headers.pop("content-type", None)
+            ep.s.headers.pop("x-requested-with", None)
+            ep.provider = "leofame"
+            ep.acct_name = acc.usage_key
+            ep.acct_cap = _endpoint_cap(acc, rules)
+            endpoints.append(ep)
+        cli.endpoints = endpoints
+        return cli
+
+    cli = tik_core.Tik(
+        base=meta["base"],
+        token="",
+        cookie="",
+        proxies=[],
+        pool=max(64, int(rules.workers) * 2),
+        timeout=25,
+        provider=provider,
+        landings=meta["landings"],
+    )
+    endpoints = []
+    for acc in accounts:
+        ep = tik_core.Endpoint(
+            base=meta["base"],
+            token=acc.token,
+            cookie=acc.cookie,
+            proxy=acc.proxy or None,
+            pool=max(64, int(rules.workers) * 2),
+            timeout=25,
+            default_referer=meta["landings"].get("follow", "/free-tiktok-followers"),
+        )
+        ep.provider = provider
+        ep.acct_name = acc.usage_key
+        ep.acct_cap = _endpoint_cap(acc, rules)
+        endpoints.append(ep)
+    cli.endpoints = endpoints
+    return cli
+
+
+TASK_FIELDS = (
+    "key", "target_id", "provider", "provider_name", "kind", "raw", "username", "aweme_id",
+    "base_fl", "cur_fl", "api_total", "real_total", "last_api", "last_real", "ok", "note",
+    "phase", "dead", "ready_at", "verify_at",
+)
+
+
+class BoostEngine:
+    def __init__(self, store: Store):
+        self.store = store
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._opts = None
+        self.started_at = 0.0
+        self.finished_at = 0.0
+        self.last_error = ""
+        self.session_notes: list[str] = []
+
+    # ---------- vòng đời ----------
+    def running(self) -> bool:
+        th = self._thread
+        return bool(th and th.is_alive())
+
+    def start(self) -> tuple[bool, str]:
+        with self._lock:
+            if self.running():
+                return False, "Engine đang chạy rồi — /stop trước khi chạy lại"
+            rules = self.store.rules.snapshot()
+            targets = self.store.targets.list()
+            if not targets:
+                return False, "Chưa có mục tiêu nào — thêm bằng /add @username hoặc link TikTok"
+            providers = [p for p in rules.providers if p in tik_core.PROVIDERS]
+            if not providers:
+                return False, "Chưa bật web nào — xem /providers"
+
+            _reset_core()
+            tik_core.STATE_FILE = str(self.store.state_path)
+            tik_core.USAGE_FILE = str(self.store.usage_path)
+            tik_core.usage_load(tik_core.USAGE_FILE)
+
+            clients = {}
+            lines: list[str] = []
+            for prov in providers:
+                accs = self.store.accounts.for_provider(prov)
+                if not accs:
+                    accs = [Account(provider=prov, name=f"{prov}-anon")]
+                clients[prov] = _build_client(prov, accs, rules)
+                lines.append(f"• {tik_core.PROVIDERS[prov]['name']}: {len(accs)} tài khoản")
+            tik_core.CLIENTS.update(clients)
+
+            self._opts = argparse.Namespace(
+                mode=rules.mode,
+                web="all",
+                user="",
+                file=str(self.store.targets.path),
+                amount=int(rules.amount),
+                workers=max(1, int(rules.workers)),
+                concurrency=max(1, int(rules.concurrency)),
+                pace=float(rules.pace),
+                proxy_file="",
+                no_proxy=True,
+                sync=bool(rules.sync),
+                cooldown=float(rules.cooldown_sec),
+                token="",
+                cookie="",
+                plain=True,
+                split=False,
+                fresh=False,
+                base=tik_core.BASE,
+                providers=providers,
+                video_mode=rules.video_mode,
+                account_daily_cap=int(rules.account_daily_cap),
+                provider_daily_cap=int(rules.provider_daily_cap),
+                global_daily_cap=int(rules.global_daily_cap),
+            )
+            self.started_at = time.time()
+            self.finished_at = 0.0
+            self.last_error = ""
+            self.session_notes = lines
+            th = threading.Thread(target=self._run, name="boost-engine", daemon=True)
+            self._thread = th
+            th.start()
+            return True, (
+                f"▶️ Engine đã chạy — {len(targets)} mục tiêu × {len(providers)} web\n" + "\n".join(lines)
+            )
+
+    def _run(self) -> None:
+        try:
+            tik_core.run(dict(tik_core.CLIENTS), self._opts)
+        except Exception as e:  # noqa: BLE001
+            self.last_error = f"{type(e).__name__}: {e}"
+            try:
+                tik_core.say(f"Engine lỗi: {self.last_error}", "err")
+            except Exception:
+                pass
+        finally:
+            self.finished_at = time.time()
+            try:
+                tik_core.usage_save(force=True)
+            except Exception:
+                pass
+
+    def stop(self, wait: float = 6.0) -> tuple[bool, str]:
+        th = self._thread
+        if not th or not th.is_alive():
+            return False, "Engine đang không chạy"
+        tik_core.STOP.set()
+        th.join(timeout=wait)
+        if th.is_alive():
+            return True, "⏳ Đã gửi lệnh dừng — engine sẽ dừng sau khi các luồng hiện tại xong"
+        return True, "⏹ Engine đã dừng"
+
+    # ---------- ảnh chụp trạng thái ----------
+    def tasks_snapshot(self) -> list[dict]:
+        out: list[dict] = []
+        for t in list(tik_core.TASKS.values()):
+            try:
+                row = {f: t.get(f) for f in TASK_FIELDS}
+                row["real_total"] = int(t.get("real_total") or 0)
+                row["api_total"] = int(t.get("api_total") or 0)
+                row["ok"] = int(t.get("ok") or 0)
+                row["last_real"] = int(t.get("last_real") or 0)
+                row["last_api"] = int(t.get("last_api") or 0)
+                row["dead"] = bool(t.get("dead"))
+                out.append(row)
+            except Exception:
+                continue
+        return out
+
+    def status(self) -> dict:
+        rules = self.store.rules.snapshot()
+        now = time.time()
+        tasks = self.tasks_snapshot()
+        usage = tik_core.usage_snapshot()
+        with tik_core.PAUSE_LOCK:
+            pauses = {k: dict(v) for k, v in tik_core.PROVIDER_PAUSES.items()}
+        accounts = []
+        for a in self.store.accounts.list():
+            cap = _endpoint_cap(a, rules)
+            accounts.append({
+                "provider": a.provider,
+                "name": a.name,
+                "usage_key": a.usage_key,
+                "proxy": bool(a.proxy),
+                "has_token": bool(a.token),
+                "has_cookie": bool(a.cookie),
+                "used": int(usage["accounts"].get(a.usage_key, 0)),
+                "cap": cap,
+            })
+        providers = []
+        for prov in tik_core.PROVIDERS:
+            meta = tik_core.PROVIDERS[prov]
+            p_pause = pauses.get(prov) or {}
+            k_pauses = {
+                k.split(":", 1)[1]: v
+                for k, v in pauses.items()
+                if k.startswith(prov + ":") and float(v.get("until") or 0) > now
+            }
+            providers.append({
+                "id": prov,
+                "name": meta["name"],
+                "kinds": list(meta["kinds"]),
+                "enabled": prov in rules.providers,
+                "accounts": len(self.store.accounts.for_provider(prov)),
+                "used": int(usage["providers"].get(prov, 0)),
+                "cap": int(rules.provider_daily_cap),
+                "paused_until": float(p_pause.get("until") or 0) if float(p_pause.get("until") or 0) > now else 0.0,
+                "paused_reason": p_pause.get("reason") or "",
+                "kind_pauses": k_pauses,
+            })
+        requests_made = sum(int(getattr(c, "requests_made", 0)) for c in tik_core.CLIENTS.values())
+        return {
+            "running": self.running(),
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "last_error": self.last_error,
+            "notes": list(self.session_notes),
+            "targets_count": len(self.store.targets.list()),
+            "requests_made": requests_made,
+            "tasks": tasks,
+            "totals": totals_from_rows(tasks),
+            "usage": usage,
+            "pauses": {k: v for k, v in pauses.items() if float(v.get("until") or 0) > now},
+            "providers": providers,
+            "accounts": accounts,
+            "rules": rules.to_dict(),
+            "logs": [list(x) for x in list(tik_core.LOGS)[-80:]],
+            "now": now,
+        }
+
+
+def totals_from_rows(tasks: list[dict]) -> dict:
+    try:
+        agg = tik_core._aggregate_stats(tasks)
+        return {
+            "targets": agg[0],
+            "active": agg[1],
+            "dead": agg[2],
+            "follow_real": agg[3],
+            "follow_api": agg[4],
+            "like_real": agg[5],
+            "like_api": agg[6],
+            "view_real": agg[7],
+            "view_api": agg[8],
+        }
+    except Exception:
+        return {
+            "targets": 0, "active": 0, "dead": 0,
+            "follow_real": 0, "follow_api": 0,
+            "like_real": 0, "like_api": 0,
+            "view_real": 0, "view_api": 0,
+        }
+
+
+def state_as_tasks(store: Store) -> list[dict]:
+    """Đọc tiến độ đã lưu để báo cáo khi engine không chạy."""
+    rows: list[dict] = []
+    for key, t in store.load_state().items():
+        if not isinstance(t, dict):
+            continue
+        row = dict(t)
+        row.setdefault("key", key)
+        row.setdefault("target_id", t.get("target_id") or "")
+        row.setdefault("dead", False)
+        rows.append(row)
+    return rows
+
+
+def format_report(tasks: list[dict], usage: dict, running: bool) -> str:
+    tot = totals_from_rows(tasks)
+    lines = [
+        "📈 BÁO CÁO TIẾN ĐỘ" + (" (đang chạy)" if running else " (đã lưu)"),
+        f"• Mục tiêu: {tot['targets']} (sống {tot['active']}, bỏ {tot['dead']})",
+        f"• Follow thực tăng: +{tot['follow_real']:,} (API báo +{tot['follow_api']:,})",
+        f"• Like thực tăng: +{tot['like_real']:,} (API báo +{tot['like_api']:,})",
+        f"• View thực tăng: +{tot['view_real']:,} (API báo +{tot['view_api']:,})",
+        f"• Hôm nay ({usage.get('day', '-')}): tổng {usage.get('global', 0)} request gửi",
+    ]
+    if tasks:
+        lines.append("")
+        lines.append("Chi tiết từng mục tiêu:")
+        shown = 0
+        for t in sorted(tasks, key=lambda x: (str(x.get("provider") or ""), str(x.get("target_id") or ""))):
+            kind = str(t.get("kind") or "?")
+            tag = {"follow": "FL", "like": "LIKE", "view": "VIEW"}.get(kind, kind.upper())
+            name = f"@{t.get('username')}" if t.get("username") else (t.get("aweme_id") or str(t.get("raw") or "")[:28])
+            if kind in ("like", "view") and t.get("aweme_id"):
+                name += f" ·{str(t['aweme_id'])[-4:]}"
+            prov = t.get("provider_name") or t.get("provider") or "?"
+            real = int(t.get("real_total") or 0)
+            api = int(t.get("api_total") or 0)
+            ok = int(t.get("ok") or 0)
+            note = str(t.get("note") or "")
+            lines.append(f"- [{tag}] {name} @ {prov}: +{real} thực / +{api} API ({ok} lần)" + (f" — {note}" if note else ""))
+            shown += 1
+            if shown >= 40:
+                rest = len(tasks) - shown
+                if rest > 0:
+                    lines.append(f"… và {rest} dòng khác — xem /csv")
+                break
+    return "\n".join(lines)

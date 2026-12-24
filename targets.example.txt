@@ -1,0 +1,20 @@
+# MỖI MỤC TIÊU LÀ MỘT DÒNG — dòng bắt đầu bằng # là ghi chú.
+#
+# Nhận tự động:
+#   @username hoặc link profile TikTok                 -> FOLLOW
+#   link video/photo TikTok hoặc Video ID (dãy số)     -> LIKE (hoặc VIEW theo video_mode)
+#
+# Tiền tố ép chế độ (đặt trước nội dung, ngăn bằng dấu : hoặc |):
+#   follow:  -> chỉ Follow
+#   like:    -> chỉ Like
+#   view:    -> chỉ View
+#   both:    -> Like + View (với video), Follow (với username)
+#   follow: / like: / view: / both: cũng áp dụng được cho mọi dòng không có tiền tố
+#   thông qua quy tắc mode (auto/follow/like/view/like+view).
+#
+# Ví dụ:
+# @akarz29
+# https://www.tiktok.com/@shopvideo83
+# like:https://www.tiktok.com/@user/video/7412345678901234567
+# view:7412345678901234567
+# both:https://vt.tiktok.com/ZSxxxxxxx/

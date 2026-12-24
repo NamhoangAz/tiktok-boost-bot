@@ -1,0 +1,32 @@
+# Render Blueprint — một bấm tạo Web Service (bot Telegram + bảng web + engine chạy chung 1 tiến trình).
+# Dùng: https://render.com/deploy?repo=https://github.com/mizuhoang422-coder/tiktok-boost-bot
+# Sau khi bấm Deploy, Render sẽ hỏi giá trị cho các biến sync:false (BOT_TOKEN, PANEL_TOKEN).
+services:
+  - type: web
+    name: tiktok-boost-bot
+    runtime: python
+    plan: free
+    region: singapore
+    branch: main
+    autoDeploy: true
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m app.main
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        value: "8898990568"
+      - key: PANEL_TOKEN
+        sync: false
+      - key: DATA_DIR
+        value: ./data
+    # Render free không có đĩa bền vững: dữ liệu trong ./data mất khi deploy/restart.
+    # Dùng /backup + /restore qua bot. Muốn giữ dữ liệu lâu dài: nâng plan Starter rồi
+    # bỏ chú thích khối disk dưới đây và đổi DATA_DIR thành /var/data.
+    # disk:
+    #   name: data
+    #   mountPath: /var/data
+    #   sizeGB: 1

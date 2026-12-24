@@ -1,0 +1,26 @@
+# Dữ liệu chạy thật — TUYỆT ĐỐI không commit (chứa token/cookie/proxy/phiên)
+data/
+backup_*.json
+ket_qua_*.csv
+*.tmp
+
+# Bí mật môi trường
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Hệ điều hành / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
