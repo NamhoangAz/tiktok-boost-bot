@@ -1,6 +1,8 @@
-# Render Blueprint — một bấm tạo Web Service (bot Telegram + bảng web + engine chạy chung 1 tiến trình).
-# Dùng: https://render.com/deploy?repo=https://github.com/NamhoangAz/tiktok-boost-bot
-# Sau khi bấm Deploy, Render sẽ hỏi giá trị cho các biến sync:false (BOT_TOKEN, PANEL_TOKEN).
+# Render Blueprint - tao Web Service (bot Telegram + /healthz, engine chung 1 tien trinh).
+# Dung: https://render.com/deploy?repo=https://github.com/NamhoangAz/tiktok-boost-bot
+# Sau khi bam Deploy, Render se hoi gia tri cho BOT_TOKEN (sync:false).
+# Luu y: plan free tu ngu sau ~15 phut khong co request; muon treo 24/24 tren Render
+# thi nang len plan tra phi (Starter+) va bat disk de giu data/.
 services:
   - type: web
     name: tiktok-boost-bot
@@ -19,13 +21,11 @@ services:
         sync: false
       - key: ADMIN_IDS
         value: "8249205817,8898990568"
-      - key: PANEL_TOKEN
-        sync: false
       - key: DATA_DIR
         value: ./data
-    # Render free không có đĩa bền vững: dữ liệu trong ./data mất khi deploy/restart.
-    # Dùng /backup + /restore qua bot. Muốn giữ dữ liệu lâu dài: nâng plan Starter rồi
-    # bỏ chú thích khối disk dưới đây và đổi DATA_DIR thành /var/data.
+    # Render free khong co dia ban vung: du lieu trong ./data mat khi deploy/restart.
+    # Muon giu data/accounts/targets/users lau dai: nang plan Starter (hoac cao hon),
+    # bo comment khoi disk duoi day va doi DATA_DIR thanh /var/data.
     # disk:
     #   name: data
     #   mountPath: /var/data

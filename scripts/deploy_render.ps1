@@ -1,19 +1,20 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Tạo Web Service "tiktok-boost-bot" trên Render bằng Render API (tuỳ chọn).
+  Tao Web Service "tiktok-boost-bot" tren Render bang Render API (tuy chon).
 .DESCRIPTION
-  Cách khuyến nghị vẫn là Render Blueprint (render.yaml) — xem README.md.
-  Script này dành cho ai muốn tạo service bằng 1 lệnh, cần Render API key
+  Cach khuyen nghi van la Render Blueprint (render.yaml) - xem README.md.
+  Script nay danh cho ai muon tao service bang 1 lenh, can Render API key
   (Dashboard Render -> Account Settings -> API Keys).
+  Luu y: plan free tu ngu sau ~15 phut khong co request; muon 24/24 tren Render
+  thi doi plan tra phi (Starter+) va bat disk de giu data/.
 
 .EXAMPLE
-  .\scripts\deploy_render.ps1 -RenderApiKey "rnd_xxx" -BotToken "123456:ABC..." -PanelToken "ma-tu-dat"
+  .\scripts\deploy_render.ps1 -RenderApiKey "rnd_xxx" -BotToken "123456:ABC..."
 #>
 param(
   [Parameter(Mandatory = $true)][string]$RenderApiKey,
   [Parameter(Mandatory = $true)][string]$BotToken,
-  [string]$PanelToken = "",
   [string]$ServiceName = "tiktok-boost-bot",
   [string]$RepoUrl = "https://github.com/NamhoangAz/tiktok-boost-bot",
   [string]$Branch = "main",
@@ -37,23 +38,23 @@ function Invoke-Render {
   } catch {
     $detail = $_.Exception.Message
     if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $detail = $_.ErrorDetails.Message }
-    throw "Render API $Method $Path lỗi: $detail"
+    throw "Render API $Method $Path loi: $detail"
   }
 }
 
-Write-Host "[1/3] Lấy ownerId..." -ForegroundColor Cyan
+Write-Host "[1/3] Lay ownerId..." -ForegroundColor Cyan
 $owners = Invoke-Render GET "/owners?limit=1"
 $firstOwner = @($owners)[0]
 $ownerId = if ($firstOwner.owner) { $firstOwner.owner.id } else { $firstOwner.id }
-if (-not $ownerId) { throw "Không lấy được ownerId từ Render API." }
+if (-not $ownerId) { throw "Khong lay duoc ownerId tu Render API." }
 
-Write-Host "[2/3] Kiểm tra service '$ServiceName' đã tồn tại chưa..." -ForegroundColor Cyan
+Write-Host "[2/3] Kiem tra service '$ServiceName' da ton tai chua..." -ForegroundColor Cyan
 $existing = @()
 try { $existing = @(Invoke-Render GET "/services?name=$ServiceName&limit=20") } catch { $existing = @() }
 foreach ($row in $existing) {
   $svc = if ($row.service) { $row.service } else { $row }
   if ($svc.name -eq $ServiceName) {
-    Write-Host "Service da ton tai — khong tao moi." -ForegroundColor Yellow
+    Write-Host "Service da ton tai - khong tao moi." -ForegroundColor Yellow
     Write-Host ("Dashboard : https://dashboard.render.com/web/" + $svc.id)
     if ($svc.serviceDetails.url) { Write-Host ("URL       : " + $svc.serviceDetails.url) }
     exit 0
@@ -66,7 +67,6 @@ $envVars = @(
   @{ key = "ADMIN_IDS"; value = $AdminIds },
   @{ key = "DATA_DIR"; value = "./data" }
 )
-if ($PanelToken) { $envVars += @{ key = "PANEL_TOKEN"; value = $PanelToken } }
 
 Write-Host "[3/3] Tao web service ($Region, plan free)..." -ForegroundColor Cyan
 $payload = @{
@@ -92,4 +92,4 @@ $svc = if ($created.service) { $created.service } else { $created }
 Write-Host "Da tao service." -ForegroundColor Green
 Write-Host ("Dashboard : https://dashboard.render.com/web/" + $svc.id)
 if ($svc.serviceDetails.url) { Write-Host ("URL       : " + $svc.serviceDetails.url) }
-Write-Host "Deploy dau chay nen tren Render — xem log trong dashboard. Kiem tra: GET <URL>/healthz -> ok"
+Write-Host "Kiem tra: GET <URL>/healthz -> ok"

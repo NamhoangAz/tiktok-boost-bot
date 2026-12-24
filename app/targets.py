@@ -111,12 +111,11 @@ class TargetBook:
         with self._lock:
             return list(self._items)
 
-    def add_many(self, text: str, rules: Rules) -> tuple[list[str], list[str], list[str]]:
-        """Trả (đã thêm, bỏ qua do trùng, lỗi)."""
+    def add_many(self, text: str) -> tuple[list[str], list[str], list[str]]:
+        """Trả (đã thêm, bỏ qua do trùng, lỗi). Không giới hạn số mục tiêu."""
         added: list[str] = []
         skipped: list[str] = []
         errors: list[str] = []
-        max_n = max(1, int(rules.max_targets))
         with self._lock:
             existing = {x.lower() for x in self._items}
             for idx, raw in enumerate((text or "").splitlines(), 1):
@@ -127,9 +126,6 @@ class TargetBook:
                 if not ok:
                     errors.append(f"dòng {idx}: '{s[:50]}' — {err}")
                     continue
-                if len(self._items) >= max_n:
-                    errors.append(f"dòng {idx}: vượt giới hạn {max_n} mục tiêu (đổi bằng /set max_targets)")
-                    break
                 if s.lower() in existing:
                     skipped.append(s)
                     continue

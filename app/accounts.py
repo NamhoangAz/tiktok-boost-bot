@@ -1,18 +1,17 @@
 """Sổ tài khoản — MỖI TÀI KHOẢN LÀ MỘT DÒNG trong data/accounts.txt.
 
 Định dạng 1 dòng (các trường phân tách bằng dấu |):
-    provider|tên|token|cookie|proxy|hạn_mức_ngày
+    provider|tên|token|cookie|proxy
 
 - provider : tikfollowers | tikfames | leofame
 - tên      : duy nhất toàn cục, [a-z0-9][a-z0-9._-]{0,23}
 - token    : x-request-token (tuỳ chọn, trống = server tự cấp)
 - cookie   : cookie phiên (tuỳ chọn)
 - proxy    : http://user:pass@host:port | user:pass@host:port | host:port (tuỳ chọn)
-- hạn mức  : số request /api/process mỗi ngày cho riêng tài khoản này
-             (trống = dùng quy tắc chung account_daily_cap, 0 = không giới hạn)
 
 Rút gọn được: `provider|tên` là đủ cho một tài khoản mới.
-Dòng bắt đầu bằng # là ghi chú, bị bỏ qua khi nạp.
+Dòng bắt đầu bằng # là ghi chú, bị bỏ qua khi nạp. Cột thứ 6 (nếu có từ dữ liệu cũ)
+bị bỏ qua — không còn hạn mức ngày.
 """
 from __future__ import annotations
 
@@ -25,10 +24,10 @@ VALID_PROVIDERS = ("tikfollowers", "tikfames", "leofame")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,23}$")
 
 HEADER = """# Mỗi tài khoản là một dòng:
-# provider|ten|token|cookie|proxy|han_muc_ngay
+# provider|ten|token|cookie|proxy
 # provider: tikfollowers | tikfames | leofame
 # Vi du:
-# tikfollowers|tk1|||http://user:pass@1.2.3.4:8000|100
+# tikfollowers|tk1|||http://user:pass@1.2.3.4:8000
 # leofame|leo1
 """
 
@@ -53,7 +52,6 @@ class Account:
     token: str = ""
     cookie: str = ""
     proxy: str = ""
-    daily_cap: int | None = None  # None = theo quy tắc chung, 0 = không giới hạn
 
     @property
     def usage_key(self) -> str:
@@ -61,8 +59,7 @@ class Account:
         return f"{self.provider}:{self.name}"
 
     def to_line(self) -> str:
-        cap = "" if self.daily_cap is None else str(int(self.daily_cap))
-        return "|".join([self.provider, self.name, self.token, self.cookie, self.proxy, cap]).rstrip("|")
+        return "|".join([self.provider, self.name, self.token, self.cookie, self.proxy]).rstrip("|")
 
 
 def parse_account_line(line: str) -> Account:
@@ -81,13 +78,7 @@ def parse_account_line(line: str) -> Account:
     token = parts[2].strip() if len(parts) > 2 else ""
     cookie = parts[3].strip() if len(parts) > 3 else ""
     proxy = normalize_proxy(parts[4].strip() if len(parts) > 4 else "")
-    cap_s = parts[5].strip() if len(parts) > 5 else ""
-    cap: int | None = None
-    if cap_s != "":
-        if not cap_s.isdigit():
-            raise ValueError("hạn mức ngày phải là số nguyên >= 0 (hoặc để trống)")
-        cap = int(cap_s)
-    return Account(provider=provider, name=name, token=token, cookie=cookie, proxy=proxy, daily_cap=cap)
+    return Account(provider=provider, name=name, token=token, cookie=cookie, proxy=proxy)
 
 
 class AccountBook:

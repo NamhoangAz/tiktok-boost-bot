@@ -1,6 +1,7 @@
-"""Quy tắc vận hành — bộ luật dùng chung cho engine, bot Telegram và bảng web.
+"""Quy tắc vận hành — bộ luật dùng chung cho engine và bot Telegram.
 
-Mọi giá trị có thể chỉnh qua lệnh /set hoặc bảng web; lưu tại data/settings.json.
+Mọi giá trị có thể chỉnh qua lệnh /set hoặc nút bấm; lưu tại data/settings.json.
+Không có hạn mức ngày / giới hạn số mục tiêu: engine chạy tới khi bạn dừng.
 """
 from __future__ import annotations
 
@@ -24,17 +25,6 @@ RULES_SPEC: dict[str, tuple[str, float, float, str]] = {
     "amount": ("int", 0, 200, "số lượng mỗi lần gửi (0 = server tự chọn)"),
     "cooldown_sec": ("int", 60, 86400, "giây chờ sau khi gửi xong/cooldown (mặc định 900)"),
     "sync": ("bool", 0, 0, "xuất phát đồng loạt (true/false)"),
-    "max_targets": ("int", 1, 500, "tối đa số mục tiêu trong danh sách"),
-    "account_daily_cap": ("int", 0, 100000, "hạn mức /api/process mỗi tài khoản mỗi ngày (0 = không giới hạn)"),
-    "provider_daily_cap": ("int", 0, 100000, "hạn mức /api/process mỗi web mỗi ngày (0 = không giới hạn)"),
-    "global_daily_cap": ("int", 0, 100000, "hạn mức tổng mọi web mỗi ngày (0 = không giới hạn)"),
-}
-
-RULES_HINTS = {
-    "amount": "vài ví dụ: follow 5, like 5, view 100–200 (0 = server tự chọn)",
-    "workers": "Render free yếu: nên 6–12",
-    "concurrency": "1 IP nên 1–2",
-    "pace": "1 IP nên 1.5–3.0 giây/lần",
 }
 
 
@@ -49,10 +39,6 @@ class Rules:
     amount: int = 0
     cooldown_sec: int = 900
     sync: bool = True
-    max_targets: int = 50
-    account_daily_cap: int = 150
-    provider_daily_cap: int = 300
-    global_daily_cap: int = 600
 
     # ---------- nạp / lưu ----------
     @classmethod
@@ -139,14 +125,12 @@ class Rules:
         return self._assign(key, value, strict=True)
 
     def describe(self) -> str:
-        d = self  # ngắn gọn
+        d = self
         lines = [
             f"mode={d.mode}  video_mode={d.video_mode}",
             f"providers={','.join(d.providers)}",
             f"workers={d.workers}  concurrency={d.concurrency}  pace={d.pace:g}s",
             f"amount={d.amount}  cooldown={d.cooldown_sec}s  sync={'true' if d.sync else 'false'}",
-            f"max_targets={d.max_targets}",
-            f"account_daily_cap={d.account_daily_cap}  provider_daily_cap={d.provider_daily_cap}  global_daily_cap={d.global_daily_cap}",
         ]
         return "\n".join(lines)
 

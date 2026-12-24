@@ -1,4 +1,4 @@
-"""Điểm khởi động (Render): web panel phục vụ PORT + bot Telegram + engine dùng chung Store."""
+"""Điểm khởi động: HTTP /healthz cho Render + bot Telegram + engine dùng chung Store."""
 from __future__ import annotations
 
 import sys
@@ -21,10 +21,10 @@ def main() -> int:
 
     from . import web
 
-    srv = web.start_web(engine, store, config.PORT)
+    srv = web.start_web(config.PORT)
 
     if not config.BOT_TOKEN:
-        print("[main] Thiếu BOT_TOKEN — bảng web vẫn chạy nhưng bot không hoạt động", flush=True)
+        print("[main] Thiếu BOT_TOKEN — chỉ chạy /healthz, bot không hoạt động", flush=True)
         try:
             while True:
                 time.sleep(3600)

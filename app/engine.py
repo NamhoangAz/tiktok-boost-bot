@@ -42,10 +42,6 @@ def _reset_core() -> None:
     tik_core.LIVE_MODE = False
 
 
-def _endpoint_cap(acc: Account, rules: Rules) -> int:
-    return int(acc.daily_cap if acc.daily_cap is not None else rules.account_daily_cap)
-
-
 def _build_client(provider: str, accounts: list[Account], rules: Rules):
     meta = tik_core.PROVIDERS[provider]
     if provider == "leofame":
@@ -72,7 +68,6 @@ def _build_client(provider: str, accounts: list[Account], rules: Rules):
             ep.s.headers.pop("x-requested-with", None)
             ep.provider = "leofame"
             ep.acct_name = acc.usage_key
-            ep.acct_cap = _endpoint_cap(acc, rules)
             endpoints.append(ep)
         cli.endpoints = endpoints
         return cli
@@ -100,7 +95,6 @@ def _build_client(provider: str, accounts: list[Account], rules: Rules):
         )
         ep.provider = provider
         ep.acct_name = acc.usage_key
-        ep.acct_cap = _endpoint_cap(acc, rules)
         endpoints.append(ep)
     cli.endpoints = endpoints
     return cli
@@ -177,9 +171,6 @@ class BoostEngine:
                 base=tik_core.BASE,
                 providers=providers,
                 video_mode=rules.video_mode,
-                account_daily_cap=int(rules.account_daily_cap),
-                provider_daily_cap=int(rules.provider_daily_cap),
-                global_daily_cap=int(rules.global_daily_cap),
             )
             self.started_at = time.time()
             self.finished_at = 0.0
@@ -244,7 +235,6 @@ class BoostEngine:
             pauses = {k: dict(v) for k, v in tik_core.PROVIDER_PAUSES.items()}
         accounts = []
         for a in self.store.accounts.list():
-            cap = _endpoint_cap(a, rules)
             accounts.append({
                 "provider": a.provider,
                 "name": a.name,
@@ -253,7 +243,6 @@ class BoostEngine:
                 "has_token": bool(a.token),
                 "has_cookie": bool(a.cookie),
                 "used": int(usage["accounts"].get(a.usage_key, 0)),
-                "cap": cap,
             })
         providers = []
         for prov in tik_core.PROVIDERS:
@@ -271,7 +260,6 @@ class BoostEngine:
                 "enabled": prov in rules.providers,
                 "accounts": len(self.store.accounts.for_provider(prov)),
                 "used": int(usage["providers"].get(prov, 0)),
-                "cap": int(rules.provider_daily_cap),
                 "paused_until": float(p_pause.get("until") or 0) if float(p_pause.get("until") or 0) > now else 0.0,
                 "paused_reason": p_pause.get("reason") or "",
                 "kind_pauses": k_pauses,
@@ -347,7 +335,6 @@ def format_report(tasks: list[dict], usage: dict, running: bool) -> str:
     if tasks:
         lines.append("")
         lines.append("Chi tiết từng mục tiêu:")
-        shown = 0
         for t in sorted(tasks, key=lambda x: (str(x.get("provider") or ""), str(x.get("target_id") or ""))):
             kind = str(t.get("kind") or "?")
             tag = {"follow": "FL", "like": "LIKE", "view": "VIEW"}.get(kind, kind.upper())
@@ -360,10 +347,4 @@ def format_report(tasks: list[dict], usage: dict, running: bool) -> str:
             ok = int(t.get("ok") or 0)
             note = str(t.get("note") or "")
             lines.append(f"- [{tag}] {name} @ {prov}: +{real} thực / +{api} API ({ok} lần)" + (f" — {note}" if note else ""))
-            shown += 1
-            if shown >= 40:
-                rest = len(tasks) - shown
-                if rest > 0:
-                    lines.append(f"… và {rest} dòng khác — xem /csv")
-                break
     return "\n".join(lines)
