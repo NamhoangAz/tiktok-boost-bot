@@ -1,5 +1,5 @@
 # Render Blueprint — một bấm tạo Web Service (bot Telegram + bảng web + engine chạy chung 1 tiến trình).
-# Dùng: https://render.com/deploy?repo=https://github.com/mizuhoang422-coder/tiktok-boost-bot
+# Dùng: https://render.com/deploy?repo=https://github.com/NamhoangAz/tiktok-boost-bot
 # Sau khi bấm Deploy, Render sẽ hỏi giá trị cho các biến sync:false (BOT_TOKEN, PANEL_TOKEN).
 services:
   - type: web

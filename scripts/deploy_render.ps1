@@ -15,7 +15,7 @@ param(
   [Parameter(Mandatory = $true)][string]$BotToken,
   [string]$PanelToken = "",
   [string]$ServiceName = "tiktok-boost-bot",
-  [string]$RepoUrl = "https://github.com/mizuhoang422-coder/tiktok-boost-bot",
+  [string]$RepoUrl = "https://github.com/NamhoangAz/tiktok-boost-bot",
   [string]$Branch = "main",
   [string]$AdminIds = "8898990568",
   [string]$Region = "singapore"

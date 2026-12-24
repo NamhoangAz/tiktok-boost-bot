@@ -242,12 +242,12 @@ Ví dụ:
 
 ## 8. Triển khai lên Render
 
-Repo GitHub: `https://github.com/mizuhoang422-coder/tiktok-boost-bot` (nhánh `main`).
+Repo GitHub: `https://github.com/NamhoangAz/tiktok-boost-bot` (nhánh `main`).
 **Token bot không nằm trong repo** — chỉ đặt trên Render.
 
 ### Cách A — Render Blueprint (khuyến nghị, một bấm)
 
-1. Mở: **https://render.com/deploy?repo=https://github.com/mizuhoang422-coder/tiktok-boost-bot**
+1. Mở: **https://render.com/deploy?repo=https://github.com/NamhoangAz/tiktok-boost-bot**
 2. Render đọc `render.yaml`, hiện form điền biến `sync: false`:
    - `BOT_TOKEN` = token bot của bạn (BotFather)
    - `PANEL_TOKEN` = mã tự đặt (dài, khó đoán) — nếu bỏ trống Render sẽ để rỗng và app tự sinh vào `data/panel.json` (mất khi redeploy → khi đó xem `/panel` sau mỗi lần deploy)
