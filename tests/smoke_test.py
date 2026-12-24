@@ -30,7 +30,7 @@ os.environ.pop("RENDER_EXTERNAL_URL", None)
 os.environ["DATA_DIR"] = str(TMP)
 os.environ["PANEL_TOKEN"] = "test-panel-token-123"
 os.environ["BOT_TOKEN"] = ""
-os.environ["ADMIN_IDS"] = "8898990568"
+os.environ["ADMIN_IDS"] = "8249205817,8898990568"
 os.environ["PUBLIC_URL"] = "https://example.onrender.com"
 
 _sock = socket.socket()
@@ -75,7 +75,8 @@ from app.store import Store  # noqa: E402
 from app.telegram_bot import TelegramBot  # noqa: E402
 
 check("config.DATA_DIR theo env", Path(config.DATA_DIR) == TMP, f"{config.DATA_DIR} != {TMP}")
-check("config.ADMIN_IDS mặc định 8898990568", config.ADMIN_IDS == [8898990568], str(config.ADMIN_IDS))
+check("config.ADMIN_IDS có 8249205817 + 8898990568", config.ADMIN_IDS == [8249205817, 8898990568], str(config.ADMIN_IDS))
+check("config.DEFAULT_ADMINS có chủ bot thật 8249205817", "8249205817" in config.DEFAULT_ADMINS and "8898990568" in config.DEFAULT_ADMINS)
 check("config.PANEL_TOKEN theo env", config.PANEL_TOKEN == "test-panel-token-123")
 check("config.PORT theo env", config.PORT == PORT, f"{config.PORT} != {PORT}")
 check("config.PUBLIC_URL theo env", config.PUBLIC_URL == "https://example.onrender.com")
@@ -583,6 +584,94 @@ check("/panel trả link + mã", "example.onrender.com" in sent[-1][1] and confi
 sent.clear()
 bot._on_message(msg(8898990568, "/resetusage"))
 check("/resetusage phản hồi", "đặt lại" in sent[-1][1].lower(), sent[-1][1])
+
+# --- bảng nút ReplyKeyboard: bấm là gửi, bot tự nhận diện ---
+rk = bot._reply_kb()
+check("_reply_kb là bảng nút 8 hàng x 2 cột, cố định", len(rk.get("keyboard") or []) == 8
+      and all(len(row) == 2 for row in rk["keyboard"]) and rk.get("is_persistent") is True
+      and rk.get("resize_keyboard") is True)
+all_labels = [cell for row in rk["keyboard"] for cell in row]
+check("_reply_kb có đủ nút chính", all(lbl in all_labels for lbl in (
+    "▶️ Chạy", "⏹ Dừng", "📊 Trạng thái", "➕ Thêm mục tiêu", "➕ Thêm tài khoản", "⚙️ Quy tắc", "❓ Hướng dẫn")))
+check("_button_key nhận nhãn có emoji", bot._button_key("📊 Trạng thái") == "status" and bot._button_key("▶️ Chạy") == "run")
+check("_button_key nhận nhãn không dấu", bot._button_key("them muc tieu") == "add_targets"
+      and bot._button_key("QUY TAC") == "rules" and bot._button_key("bang web") == "panel")
+check("_button_key trả rỗng với chữ lạ", bot._button_key("hello world") == "")
+
+sent.clear()
+bot._on_message(msg(8249205817, "📊 Trạng thái"))
+check("admin 8249205817 bấm nút được nhận", sent and "TRẠNG THÁI" in sent[-1][1]
+      and sent[-1][2] and "keyboard" in sent[-1][2], str(sent[-1:])[:200])
+
+sent.clear()
+n_before = len(bot_store.targets.list())
+bot._on_message(msg(8249205817, "➕ Thêm mục tiêu"))
+check("nút ➕ Thêm mục tiêu mở phiên nhập", "THÊM MỤC TIÊU" in sent[-1][1] and 8249205817 in bot._pending)
+bot._on_message(msg(8249205817, "@btn_target\nview:7412345678901234567"))
+check("gửi danh sách sau nút tự thêm mục tiêu", len(bot_store.targets.list()) == n_before + 2
+      and "Đã thêm 2 mục tiêu" in sent[-1][1] and 8249205817 not in bot._pending, sent[-1][1][:160])
+
+sent.clear()
+n_acc = len(bot_store.accounts.list())
+bot._on_message(msg(8249205817, "➕ Thêm tài khoản"))
+check("nút ➕ Thêm tài khoản mở phiên nhập", "THÊM TÀI KHOẢN" in sent[-1][1] and 8249205817 in bot._pending)
+bot._on_message(msg(8249205817, "leofame|btnacc1|||1.2.3.4:9000|50"))
+check("gửi danh sách sau nút tự thêm tài khoản", len(bot_store.accounts.list()) == n_acc + 1
+      and bot_store.accounts.get("btnacc1") is not None and 8249205817 not in bot._pending)
+
+bot._on_message(msg(8249205817, "➕ Thêm mục tiêu"))
+bot._on_message(msg(8249205817, "❓ Hướng dẫn"))
+check("bấm nút khác huỷ phiên nhập", 8249205817 not in bot._pending and "HƯỚNG DẪN" in sent[-1][1])
+
+sent.clear()
+bot._on_message(msg(8249205817, "xin chao bot"))
+check("văn bản lạ nhắc bấm bảng nút", "Bấm nút" in sent[-1][1] and sent[-1][2] and "keyboard" in sent[-1][2])
+
+sent.clear()
+bot._on_message(msg(8249205817, "♻️ Reset hạn mức"))
+check("nút Reset hạn mức hỏi xác nhận", sent and "usage:reset_yes" in json.dumps(sent[-1][2]))
+edits.clear(); answers.clear()
+bot._on_callback({"id": "cbr", "from": {"id": 8249205817},
+                  "message": {"chat": {"id": 8249205817}, "message_id": 11}, "data": "usage:reset_yes"})
+check("callback usage:reset_yes đặt lại bộ đếm", edits and "Đã đặt lại" in edits[-1][2])
+
+# --- callback bảng quy tắc / xoá theo hash ---
+kb_rules_json = json.dumps(bot._kb_rules())
+check("_kb_rules có nút xoay vòng + sửa số", "cyc:mode" in kb_rules_json and "rule:edit:workers" in kb_rules_json)
+edits.clear(); answers.clear()
+mode_before = bot_store.rules.snapshot().mode
+bot._on_callback({"id": "cbc", "from": admin, "message": {"chat": {"id": 8898990568}, "message_id": 12}, "data": "cyc:mode"})
+mode_after = bot_store.rules.snapshot().mode
+check("callback cyc:mode xoay vòng mode", mode_after != mode_before and edits and "QUY TẮC" in edits[-1][2],
+      f"{mode_before} -> {mode_after}")
+
+edits.clear(); answers.clear(); sent.clear()
+bot._on_callback({"id": "cbe", "from": admin, "message": {"chat": {"id": 8898990568}, "message_id": 12}, "data": "rule:edit:workers"})
+check("callback rule:edit:workers mở phiên nhập số", 8898990568 in bot._pending
+      and bot._pending[8898990568].get("key") == "workers" and sent and "workers" in sent[-1][1])
+bot._on_message(msg(8898990568, "5"))
+check("nhập số sau nút sửa quy tắc cập nhật workers",
+      bot_store.rules.snapshot().workers == 5 and 8898990568 not in bot._pending)
+
+targets_now = bot_store.targets.list()
+check("_kb_targets có nút xoá theo hash", bool(targets_now)
+      and f"tgt:del:{telegram_bot._h(targets_now[0])}" in json.dumps(bot._kb_targets()))
+hit = targets_now[0]
+edits.clear(); answers.clear()
+bot._on_callback({"id": "cbd", "from": admin, "message": {"chat": {"id": 8898990568}, "message_id": 13},
+                  "data": f"tgt:del:{telegram_bot._h(hit)}"})
+check("callback tgt:del hash xoá đúng mục tiêu", hit not in bot_store.targets.list()
+      and len(bot_store.targets.list()) == len(targets_now) - 1 and edits and "tgt:del:" in json.dumps(edits[-1][3]))
+
+accs_now = bot_store.accounts.list()
+check("_kb_accounts có nút xoá theo hash", bool(accs_now)
+      and f"acc:del:{telegram_bot._h(accs_now[0].name)}" in json.dumps(bot._kb_accounts()))
+ahit = accs_now[0].name
+edits.clear(); answers.clear()
+bot._on_callback({"id": "cba", "from": admin, "message": {"chat": {"id": 8898990568}, "message_id": 14},
+                  "data": f"acc:del:{telegram_bot._h(ahit)}"})
+check("callback acc:del hash xoá đúng tài khoản", bot_store.accounts.get(ahit) is None
+      and len(bot_store.accounts.list()) == len(accs_now) - 1)
 _orig_run_bot = tik_core.run
 
 
@@ -634,7 +723,7 @@ for rel in ("render.yaml", "Dockerfile", "requirements.txt", ".gitignore", "READ
 ry = (ROOT / "render.yaml").read_text(encoding="utf-8")
 for needle in ("runtime: python", "plan: free", "region: singapore", "buildCommand: pip install -r requirements.txt",
                "startCommand: python -m app.main", "healthCheckPath: /healthz", "key: BOT_TOKEN", "sync: false",
-               "key: ADMIN_IDS", "value: \"8898990568\"", "key: PANEL_TOKEN", "key: DATA_DIR"):
+               "key: ADMIN_IDS", "value: \"8249205817,8898990568\"", "key: PANEL_TOKEN", "key: DATA_DIR"):
     check(f"render.yaml có: {needle}", needle in ry, "không thấy")
 
 gi = (ROOT / ".gitignore").read_text(encoding="utf-8")
@@ -643,7 +732,7 @@ check(".gitignore bỏ qua .env", ".env" in gi)
 
 readme = (ROOT / "README.md").read_text(encoding="utf-8")
 for needle in ("render.com/deploy", "BOT_TOKEN", "PANEL_TOKEN", "/healthz", "/acc add", "/add", "/set",
-               "/backup", "/restore", "/panel", "8898990568", "account_daily_cap"):
+               "/backup", "/restore", "/panel", "8249205817", "8898990568", "account_daily_cap", "ReplyKeyboard"):
     check(f"README có: {needle}", needle in readme, "không thấy")
 
 req = (ROOT / "requirements.txt").read_text(encoding="utf-8")

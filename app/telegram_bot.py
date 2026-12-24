@@ -7,8 +7,11 @@ Mọi chức năng đều nối chung một Store + BoostEngine:
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
+import re
 import time
+import unicodedata
 
 import requests
 
@@ -20,6 +23,69 @@ from .store import Store
 from .targets import check_entry, kinds_for, providers_for_kind
 
 TG_API = "https://api.telegram.org"
+
+# Bảng nút cố định (ReplyKeyboard) — bấm là gửi, bot tự nhận diện theo nhãn.
+BTN = {
+    "run": "▶️ Chạy",
+    "stop": "⏹ Dừng",
+    "status": "📊 Trạng thái",
+    "report": "📈 Báo cáo",
+    "targets": "🎯 Mục tiêu",
+    "accounts": "👤 Tài khoản",
+    "add_targets": "➕ Thêm mục tiêu",
+    "add_accounts": "➕ Thêm tài khoản",
+    "rules": "⚙️ Quy tắc",
+    "providers": "🧩 Web",
+    "logs": "📜 Log",
+    "csv": "📤 CSV",
+    "panel": "🌐 Bảng web",
+    "backup": "💾 Sao lưu",
+    "resetusage": "♻️ Reset hạn mức",
+    "help": "❓ Hướng dẫn",
+}
+
+_BTN_ALIASES = {
+    "run": ("chay", "run", "bat dau", "start"),
+    "stop": ("dung", "stop"),
+    "status": ("trang thai", "status"),
+    "report": ("bao cao", "report"),
+    "targets": ("muc tieu", "targets", "list"),
+    "accounts": ("tai khoan", "accounts", "acc"),
+    "add_targets": ("them muc tieu", "add targets", "add target"),
+    "add_accounts": ("them tai khoan", "add accounts", "add account", "them acc"),
+    "rules": ("quy tac", "rules", "cai dat"),
+    "providers": ("web", "providers", "provider"),
+    "logs": ("log", "logs"),
+    "csv": ("csv", "xuat csv"),
+    "panel": ("bang web", "panel"),
+    "backup": ("sao luu", "backup"),
+    "resetusage": ("reset han muc", "reset usage", "resetusage"),
+    "help": ("huong dan", "help", "menu"),
+}
+
+
+def _norm_label(s: str) -> str:
+    s = unicodedata.normalize("NFD", s or "")
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = s.replace("đ", "d").replace("Đ", "D").lower()
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+def _build_btn_lookup() -> dict[str, str]:
+    table: dict[str, str] = {}
+    for key, label in BTN.items():
+        table[_norm_label(label)] = key
+        for alias in _BTN_ALIASES.get(key, ()):
+            table.setdefault(_norm_label(alias), key)
+    return table
+
+
+BTN_LOOKUP = _build_btn_lookup()
+
+
+def _h(raw: str) -> str:
+    """Mã ngắn ổn định để gắn nút xoá với đúng mục (callback_data ≤ 64 byte)."""
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:10]
 
 
 def _dur(sec: float) -> str:
@@ -42,6 +108,7 @@ class TelegramBot:
         self.engine = engine
         self._session = requests.Session()
         self._stop = False
+        self._pending: dict[int, dict] = {}   # chat_id -> {"mode": "targets"|"accounts"|"rule", "key": ..., "expires": ts}
 
     # ================= Bot API cơ bản =================
     def call(self, method: str, payload: dict | None = None, timeout: float = 40) -> dict | None:
@@ -125,6 +192,7 @@ class TelegramBot:
         uname = (me.get("result") or {}).get("username", "?")
         print(f"[bot] @{uname} online · admin={config.ADMIN_IDS}", flush=True)
         offset = 0
+        last_warn = 0.0
         while not self._stop:
             try:
                 res = self.call(
@@ -133,6 +201,12 @@ class TelegramBot:
                     timeout=40,
                 )
                 if not res or not res.get("ok"):
+                    now = time.time()
+                    if now - last_warn > 30:
+                        desc = (res or {}).get("description") or "không có phản hồi"
+                        code = (res or {}).get("error_code") or "?"
+                        print(f"[bot] getUpdates lỗi {code}: {desc}", flush=True)
+                        last_warn = now
                     time.sleep(3)
                     continue
                 for upd in res.get("result") or []:
@@ -179,11 +253,36 @@ class TelegramBot:
                 [{"text": "▶️ Chạy", "callback_data": "act:run"}, {"text": "⏹ Dừng", "callback_data": "act:stop"}],
                 [{"text": "📊 Trạng thái", "callback_data": "act:status"}, {"text": "📈 Báo cáo", "callback_data": "act:report"}],
                 [{"text": "🎯 Mục tiêu", "callback_data": "m:targets"}, {"text": "👤 Tài khoản", "callback_data": "m:accounts"}],
+                [{"text": "➕ Thêm mục tiêu", "callback_data": "act:add_targets"}, {"text": "➕ Thêm tài khoản", "callback_data": "act:add_accounts"}],
                 [{"text": "🧩 Web", "callback_data": "m:providers"}, {"text": "⚙️ Quy tắc", "callback_data": "m:rules"}],
                 [{"text": "📜 Log", "callback_data": "act:logs"}, {"text": "📤 CSV", "callback_data": "act:csv"}],
                 [{"text": "🌐 Bảng web", "callback_data": "act:panel"}, {"text": "💾 Sao lưu", "callback_data": "act:backup"}],
+                [{"text": "♻️ Reset hạn mức", "callback_data": "act:reset_usage"}, {"text": "❓ Hướng dẫn", "callback_data": "act:help"}],
             ]
         }
+
+    def _reply_kb(self) -> dict:
+        """Bảng nút cố định dưới ô nhập — bấm là gửi nhãn, bot tự nhận diện."""
+        rows = [
+            [BTN["run"], BTN["stop"]],
+            [BTN["status"], BTN["report"]],
+            [BTN["targets"], BTN["accounts"]],
+            [BTN["add_targets"], BTN["add_accounts"]],
+            [BTN["rules"], BTN["providers"]],
+            [BTN["logs"], BTN["csv"]],
+            [BTN["panel"], BTN["backup"]],
+            [BTN["resetusage"], BTN["help"]],
+        ]
+        return {
+            "keyboard": rows,
+            "resize_keyboard": True,
+            "is_persistent": True,
+            "input_field_placeholder": "Bấm nút bên dưới để thao tác…",
+        }
+
+    @staticmethod
+    def _button_key(text: str) -> str:
+        return BTN_LOOKUP.get(_norm_label(text), "")
 
     def _kb_back(self) -> dict:
         return {"inline_keyboard": [[{"text": "⬅️ Menu", "callback_data": "m:main"}]]}
@@ -196,7 +295,8 @@ class TelegramBot:
             f"🤖 TIKTOK BOOST BOT — {state}\n"
             f"🎯 {st['targets_count']} mục tiêu · 👤 {len(st['accounts'])} tài khoản · 🧩 {len(r['providers'])} web\n"
             f"⚙️ workers={r['workers']} · concurrency={r['concurrency']} · pace={r['pace']}s · amount={r['amount']}\n\n"
-            "Chuỗi vận hành: thêm Mục tiêu + Tài khoản, chỉnh Quy tắc → ▶️ Chạy → 📊 Trạng thái → 📈 Báo cáo.\n"
+            "Bảng nút bên dưới luôn hiện — chỉ cần bấm nút, không cần gõ lệnh:\n"
+            "➕ Thêm mục tiêu / ➕ Thêm tài khoản → điền danh sách → ▶️ Chạy → 📊 Trạng thái → 📈 Báo cáo.\n"
             "Gõ /help để xem hướng dẫn đầy đủ."
         )
 
@@ -256,7 +356,7 @@ class TelegramBot:
         rules = self.store.rules.snapshot()
         lines = [
             f"🎯 MỤC TIÊU ({len(items)}/{rules.max_targets})",
-            "Mỗi dòng 1 mục tiêu. Thêm bằng:",
+            "Mỗi dòng 1 mục tiêu. Bấm ➕ Thêm mục tiêu (hoặc /add @username):",
             "/add @username",
             "/add like:https://www.tiktok.com/@user/video/7412345678901234567",
             "/add view:7412345678901234567",
@@ -274,8 +374,20 @@ class TelegramBot:
         if len(items) > 30:
             lines.append(f"… và {len(items) - 30} mục tiêu nữa — /list xem đủ hoặc /csv")
         lines.append("")
-        lines.append("Xoá: /del <nội dung> · /del #<số> · /del all")
+        lines.append("Bấm nút ❌ bên dưới để xoá từng mục · /del <nội dung> · /del #<số> · /del all")
         return "\n".join(lines)
+
+    def _kb_targets(self) -> dict:
+        items = self.store.targets.list()
+        rows = [
+            [{"text": "➕ Thêm mục tiêu", "callback_data": "tgt:add"},
+             {"text": "🔄 Tải lại", "callback_data": "m:targets"}],
+            [{"text": "🧹 Xoá tất cả", "callback_data": "tgt:clear"},
+             {"text": "⬅️ Menu", "callback_data": "m:main"}],
+        ]
+        for raw in items[:20]:
+            rows.append([{"text": "❌ " + raw[:48], "callback_data": f"tgt:del:{_h(raw)}"}])
+        return {"inline_keyboard": rows}
 
     def _accounts_text(self) -> str:
         accs = self.store.accounts.list()
@@ -285,8 +397,8 @@ class TelegramBot:
         lines = [
             f"👤 TÀI KHOẢN ({len(accs)})",
             "Mỗi tài khoản 1 dòng: provider|tên|token|cookie|proxy|hạn_mức_ngày",
-            "Thêm: /acc add <dòng>  (gửi nhiều dòng để thêm hàng loạt)",
-            "Xoá: /acc del <tên> · /acc del all",
+            "Thêm: bấm ➕ Thêm tài khoản (gửi nhiều dòng để thêm hàng loạt)",
+            "Xoá: bấm nút ❌ bên dưới · /acc del <tên> · /acc del all",
             "",
         ]
         if not accs:
@@ -314,16 +426,52 @@ class TelegramBot:
         lines.append("leofame|leo1|||http://user:pass@5.6.7.8:8000")
         return "\n".join(lines)
 
+    def _kb_accounts(self) -> dict:
+        accs = self.store.accounts.list()
+        rows = [
+            [{"text": "➕ Thêm tài khoản", "callback_data": "acc:add"},
+             {"text": "🔄 Tải lại", "callback_data": "m:accounts"}],
+            [{"text": "🧹 Xoá tất cả", "callback_data": "acc:clear"},
+             {"text": "⬅️ Menu", "callback_data": "m:main"}],
+        ]
+        for a in accs[:20]:
+            rows.append([{"text": f"❌ {a.provider}|{a.name}", "callback_data": f"acc:del:{_h(a.name)}"}])
+        return {"inline_keyboard": rows}
+
     def _rules_text(self) -> str:
         rules = self.store.rules.snapshot()
-        lines = ["⚙️ QUY TẮC HIỆN TẠI", rules.describe(), "", "Đổi bằng: /set <khoá> <giá trị>  ·  ví dụ: /set workers 6", ""]
-        for k, (_kind, lo, hi, desc) in RULES_SPEC.items():
+        lines = [
+            "⚙️ QUY TẮC HIỆN TẠI",
+            rules.describe(),
+            "",
+            "Bấm nút bên dưới để đổi bằng tay (không cần gõ lệnh).",
+            "Vẫn gõ được: /set <khoá> <giá trị> · ví dụ: /set workers 6",
+            "",
+        ]
+        for k, (_kind, _lo, _hi, desc) in RULES_SPEC.items():
             lines.append(f"• {k}: {desc}")
         lines.append("")
         lines.append("Mẹo: mode nhận auto/follow/like/view/like+view · providers nhận danh sách web cách nhau bởi dấu phẩy.")
         if self.engine.running():
-            lines.append("⚠ Engine đang chạy — /stop rồi /run để áp dụng quy tắc mới.")
+            lines.append("⚠ Engine đang chạy — bấm ⏹ Dừng rồi ▶️ Chạy để áp dụng quy tắc mới.")
         return "\n".join(lines)
+
+    def _kb_rules(self) -> dict:
+        rules = self.store.rules.snapshot()
+        rows = [
+            [{"text": f"🔁 mode: {rules.mode}", "callback_data": "cyc:mode"},
+             {"text": f"🔁 video_mode: {rules.video_mode}", "callback_data": "cyc:video_mode"}],
+            [{"text": f"🔁 sync: {'true' if rules.sync else 'false'}", "callback_data": "cyc:sync"},
+             {"text": "🧩 Bật/tắt web", "callback_data": "m:providers"}],
+        ]
+        numeric = ("workers", "concurrency", "pace", "amount", "cooldown_sec", "max_targets",
+                   "account_daily_cap", "provider_daily_cap", "global_daily_cap")
+        for k in numeric:
+            if k in RULES_SPEC:
+                rows.append([{"text": f"✏️ {k} = {getattr(rules, k)}", "callback_data": f"rule:edit:{k}"}])
+        rows.append([{"text": "🔄 Tải lại", "callback_data": "m:rules"},
+                     {"text": "⬅️ Menu", "callback_data": "m:main"}])
+        return {"inline_keyboard": rows}
 
     def _providers_text(self) -> str:
         st = self.engine.status()
@@ -364,39 +512,41 @@ class TelegramBot:
     def _help_text(self) -> str:
         return (
             "🤖 HƯỚNG DẪN — TIKTOK BOOST BOT\n\n"
-            "Chuỗi hoạt động: Mục tiêu + Tài khoản + Quy tắc → ▶️ Chạy → Trạng thái → Báo cáo → CSV.\n\n"
-            "1) MỤC TIÊU — mỗi mục tiêu 1 dòng\n"
-            " /add @username\n"
-            " /add like:https://www.tiktok.com/@user/video/7412345678901234567\n"
-            " /add view:7412345678901234567\n"
-            " /add both:<link video>  (Like + View)\n"
-            " /add gửi nhiều dòng để thêm hàng loạt\n"
-            " /list · /del <nội dung|#số|all>\n\n"
-            "2) TÀI KHOẢN — mỗi tài khoản 1 dòng\n"
+            "BẢNG NÚT BÊN DƯỚI LUÔN HIỆN — CHỈ CẦN BẤM, KHÔNG CẦN GÕ LỆNH:\n"
+            " ▶️ Chạy · ⏹ Dừng · 📊 Trạng thái · 📈 Báo cáo\n"
+            " 🎯 Mục tiêu · 👤 Tài khoản · ➕ Thêm mục tiêu · ➕ Thêm tài khoản\n"
+            " ⚙️ Quy tắc (bấm nút để đổi) · 🧩 Web (bật/tắt) · 📜 Log · 📤 CSV\n"
+            " 🌐 Bảng web · 💾 Sao lưu · ♻️ Reset hạn mức · ❓ Hướng dẫn\n\n"
+            "1) MỤC TIÊU — bấm ➕ Thêm mục tiêu rồi gửi mỗi dòng 1 mục tiêu:\n"
+            " @username\n"
+            " like:https://www.tiktok.com/@user/video/7412345678901234567\n"
+            " view:7412345678901234567\n"
+            " both:<link video>  (Like + View)\n"
+            " Bấm 🎯 Mục tiêu để xem danh sách; bấm nút ❌ để xoá từng mục hoặc 🧹 Xoá tất cả.\n"
+            " Lệnh nhanh: /add ... · /list · /del <nội dung|#số|all>\n\n"
+            "2) TÀI KHOẢN — bấm ➕ Thêm tài khoản rồi gửi mỗi dòng 1 tài khoản:\n"
             " Định dạng: provider|tên|token|cookie|proxy|hạn_mức_ngày\n"
-            " /acc add tikfollowers|tk1|||http://user:pass@ip:port|100\n"
-            " /acc add leofame|leo1\n"
-            " /acc list · /acc del <tên|all>\n"
-            " Web không có tài khoản sẽ dùng 1 phiên ẩn danh theo hạn mức chung.\n\n"
-            "3) QUY TẮC\n"
-            " /rules · /set workers 8 · /set concurrency 2 · /set pace 2\n"
-            " /set amount 0 · /set cooldown_sec 900 · /set sync true\n"
-            " /set mode auto|follow|like|view|like+view\n"
-            " /set video_mode like|view|like+view\n"
-            " /set providers tikfollowers,tikfames,leofame\n"
-            " /set account_daily_cap 150 · /set provider_daily_cap 300 · /set global_daily_cap 600\n"
-            " /set max_targets 50\n\n"
+            " tikfollowers|tk1|||http://user:pass@ip:port|100\n"
+            " tikfames|tk2\n"
+            " Bấm 👤 Tài khoản để xem; nút ❌ xoá từng tài khoản, 🧹 Xoá tất cả.\n"
+            " Lệnh nhanh: /acc add ... · /acc list · /acc del <tên|all>\n\n"
+            "3) QUY TẮC — bấm ⚙️ Quy tắc:\n"
+            " • Nút 🔁 mode / video_mode / sync: bấm để xoay vòng giá trị.\n"
+            " • Nút ✏️ workers, concurrency, pace, amount, cooldown_sec, max_targets,\n"
+            "   account_daily_cap, provider_daily_cap, global_daily_cap: bấm rồi gửi số mới.\n"
+            " • Nút 🧩 Bật/tắt web: bấm từng web để bật/tắt.\n"
+            " Lệnh nhanh: /rules · /set <khoá> <giá trị> · /providers\n\n"
             "4) VẬN HÀNH\n"
-            " /run · /stop · /status · /report · /csv · /logs\n"
-            " /panel (bảng web) · /backup · /restore (gửi kèm file .json)\n"
-            " /resetusage — đặt lại bộ đếm hạn mức hôm nay\n\n"
+            " ▶️ Chạy / ⏹ Dừng · 📊 Trạng thái · 📈 Báo cáo · 📜 Log\n"
+            " 📤 CSV · 🌐 Bảng web (link + mã truy cập) · 💾 Sao lưu\n"
+            " ♻️ Reset hạn mức (có xác nhận) · /restore (gửi kèm file .json)\n\n"
             "QUY TẮC BẮT BUỘC\n"
-            " • Chỉ admin (ADMIN_IDS) được điều khiển.\n"
+            " • Chỉ admin trong ADMIN_IDS được điều khiển.\n"
             " • Mỗi mục tiêu chạy một lần trên mỗi web theo loại (FOLLOW/LIKE/VIEW); web không hỗ trợ loại thì bỏ qua.\n"
             " • Hạn mức ngày: tổng → web → tài khoản; chạm là nghỉ tới 00:10 hôm sau.\n"
             " • Server báo daily_limit → cả web nghỉ; cooldown/429 → chờ đúng hẹn; 5xx/timeout → giãn nhịp luỹ tiến.\n"
-            " • Đổi quy tắc/web/tài khoản khi đang chạy cần /stop rồi /run.\n"
-            " • Dữ liệu trên Render free là tạm thời — /backup thường xuyên, khôi phục bằng /restore.\n"
+            " • Đổi quy tắc/web/tài khoản khi đang chạy cần ⏹ Dừng rồi ▶️ Chạy.\n"
+            " • Render free có ổ đĩa tạm — bấm 💾 Sao lưu thường xuyên; khôi phục bằng /restore.\n"
         )
 
     def _panel_text(self) -> str:
@@ -428,57 +578,182 @@ class TelegramBot:
         text = (msg.get("text") or "").strip()
         if not text:
             return
-        parts = text.split(None, 1)
-        cmd = parts[0].split("@")[0].lower()
-        arg = parts[1].strip() if len(parts) > 1 else ""
 
+        # 1) Lệnh slash (/start, /run, ...)
+        if text.startswith("/"):
+            self._pending.pop(chat_id, None)
+            parts = text.split(None, 1)
+            cmd = parts[0].split("@")[0].lower()
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            self._on_command(chat_id, cmd, arg)
+            return
+
+        # 2) Nút bấm trên bảng (ReplyKeyboard gửi nhãn nút về như tin nhắn)
+        key = self._button_key(text)
+        if key:
+            self._pending.pop(chat_id, None)
+            self._on_action(chat_id, key)
+            return
+
+        # 3) Đang chờ nhập liệu (thêm mục tiêu / tài khoản / giá trị quy tắc)
+        pend = self._pending.get(chat_id)
+        if pend:
+            if pend.get("expires", 0) < time.time():
+                self._pending.pop(chat_id, None)
+                self.send(chat_id, "⌛ Phiên nhập đã hết hạn. Bấm lại nút để thao tác.", self._reply_kb())
+                return
+            self._on_input(chat_id, pend, text)
+            return
+
+        # 4) Văn bản lạ
+        self.send(chat_id, "Bấm nút trên bảng điều khiển bên dưới để thao tác (hoặc /menu).", self._reply_kb())
+
+    def _on_command(self, chat_id: int, cmd: str, arg: str) -> None:
         if cmd in ("/start", "/menu"):
-            self.send(chat_id, self._main_text(), self._kb_main())
+            self.send(chat_id, self._main_text(), self._reply_kb())
         elif cmd == "/help":
-            self.send(chat_id, self._help_text(), self._kb_main())
-        elif cmd == "/status":
-            self.send(chat_id, self._status_text(), self._kb_back())
+            self.send(chat_id, self._help_text(), self._reply_kb())
         elif cmd == "/run":
-            ok, msg_out = self.engine.start()
-            self.send(chat_id, msg_out, self._kb_main())
+            self._on_action(chat_id, "run")
         elif cmd == "/stop":
-            _ok, msg_out = self.engine.stop()
-            self.send(chat_id, msg_out, self._kb_main())
+            self._on_action(chat_id, "stop")
+        elif cmd == "/status":
+            self._on_action(chat_id, "status")
+        elif cmd == "/report":
+            self._on_action(chat_id, "report")
         elif cmd == "/add":
             self._cmd_add(chat_id, arg)
         elif cmd == "/del":
             self._cmd_del(chat_id, arg)
         elif cmd in ("/list", "/targets"):
-            self.send(chat_id, self._targets_text(), self._kb_back())
+            self.send(chat_id, self._targets_text(), self._kb_targets())
         elif cmd == "/acc":
             self._cmd_acc(chat_id, arg)
         elif cmd == "/rules":
-            self.send(chat_id, self._rules_text(), self._kb_back())
+            self.send(chat_id, self._rules_text(), self._kb_rules())
         elif cmd == "/set":
             self._cmd_set(chat_id, arg)
         elif cmd == "/providers":
             self.send(chat_id, self._providers_text(), self._kb_providers())
-        elif cmd == "/report":
-            self._send_report(chat_id)
         elif cmd == "/csv":
             self._send_csv(chat_id)
         elif cmd == "/logs":
-            self.send(chat_id, self._logs_text(), self._kb_back())
+            self.send(chat_id, self._logs_text(), self._reply_kb())
         elif cmd == "/panel":
-            self.send(chat_id, self._panel_text(), self._kb_back())
+            self.send(chat_id, self._panel_text(), self._reply_kb())
         elif cmd == "/backup":
             self._send_backup(chat_id)
         elif cmd == "/restore":
-            self.send(chat_id, "♻️ Hãy gửi kèm file .json (caption /restore hoặc chỉ cần đính kèm file .json). Nhớ /stop trước khi khôi phục.")
+            self.send(chat_id, "♻️ Hãy gửi kèm file .json (caption /restore hoặc chỉ cần đính kèm file .json). Nhớ bấm ⏹ Dừng trước khi khôi phục.")
         elif cmd == "/resetusage":
             tik_core.usage_reset_today("all")
-            self.send(chat_id, "♻️ Đã đặt lại bộ đếm hạn mức hôm nay (tổng + web + tài khoản).", self._kb_back())
+            self.send(chat_id, "♻️ Đã đặt lại bộ đếm hạn mức hôm nay (tổng + web + tài khoản).", self._reply_kb())
         else:
-            self.send(chat_id, "Không hiểu lệnh này. Gõ /menu hoặc /help.", self._kb_main())
+            self.send(chat_id, "Không hiểu lệnh này. Bấm /menu hoặc nút ❓ Hướng dẫn.", self._reply_kb())
+
+    def _on_action(self, chat_id: int, key: str) -> None:
+        if key == "run":
+            _ok, out = self.engine.start()
+            self.send(chat_id, out, self._reply_kb())
+        elif key == "stop":
+            _ok, out = self.engine.stop()
+            self.send(chat_id, out, self._reply_kb())
+        elif key == "status":
+            self.send(chat_id, self._status_text(), self._reply_kb())
+        elif key == "report":
+            self._send_report(chat_id)
+        elif key == "targets":
+            self.send(chat_id, self._targets_text(), self._kb_targets())
+        elif key == "accounts":
+            self.send(chat_id, self._accounts_text(), self._kb_accounts())
+        elif key == "add_targets":
+            self._start_add_targets(chat_id)
+        elif key == "add_accounts":
+            self._start_add_accounts(chat_id)
+        elif key == "rules":
+            self.send(chat_id, self._rules_text(), self._kb_rules())
+        elif key == "providers":
+            self.send(chat_id, self._providers_text(), self._kb_providers())
+        elif key == "logs":
+            self.send(chat_id, self._logs_text(), self._reply_kb())
+        elif key == "csv":
+            self._send_csv(chat_id)
+        elif key == "panel":
+            self.send(chat_id, self._panel_text(), self._reply_kb())
+        elif key == "backup":
+            self._send_backup(chat_id)
+        elif key == "resetusage":
+            self._ask_reset_usage(chat_id)
+        elif key == "help":
+            self.send(chat_id, self._help_text(), self._reply_kb())
+
+    def _ask_reset_usage(self, chat_id: int) -> None:
+        self.send(
+            chat_id,
+            "♻️ Đặt lại bộ đếm hạn mức HÔM NAY (tổng + web + tài khoản)?",
+            {"inline_keyboard": [
+                [{"text": "✅ Xác nhận reset", "callback_data": "usage:reset_yes"}],
+                [{"text": "⬅️ Huỷ", "callback_data": "usage:reset_no"}],
+            ]},
+        )
+
+    def _start_add_targets(self, chat_id: int) -> None:
+        self._pending[chat_id] = {"mode": "targets", "expires": time.time() + 600}
+        self.send(
+            chat_id,
+            "➕ THÊM MỤC TIÊU\n"
+            "Gửi tin nhắn tiếp theo, mỗi dòng 1 mục tiêu:\n"
+            " @username\n"
+            " like:https://www.tiktok.com/@user/video/7412345678901234567\n"
+            " view:7412345678901234567\n"
+            " both:<link video>  (Like + View)\n\n"
+            "Bấm nút bất kỳ trên bảng để huỷ.",
+            self._reply_kb(),
+        )
+
+    def _start_add_accounts(self, chat_id: int) -> None:
+        self._pending[chat_id] = {"mode": "accounts", "expires": time.time() + 600}
+        self.send(
+            chat_id,
+            "➕ THÊM TÀI KHOẢN\n"
+            "Gửi tin nhắn tiếp theo, mỗi dòng 1 tài khoản:\n"
+            " provider|tên|token|cookie|proxy|hạn_mức_ngày\n"
+            " tikfollowers|tk1|||http://user:pass@1.2.3.4:8000|100\n"
+            " tikfames|tk2\n"
+            " leofame|leo1|||http://user:pass@5.6.7.8:8000\n\n"
+            "Bấm nút bất kỳ trên bảng để huỷ.",
+            self._reply_kb(),
+        )
+
+    def _on_input(self, chat_id: int, pend: dict, text: str) -> None:
+        mode = pend.get("mode")
+        if mode == "targets":
+            self._pending.pop(chat_id, None)
+            self._cmd_add(chat_id, text)
+        elif mode == "accounts":
+            self._pending.pop(chat_id, None)
+            self._add_accounts(chat_id, text)
+        elif mode == "rule":
+            key = str(pend.get("key") or "")
+            try:
+                val = self.store.rules.set(key, text.strip())
+            except (ValueError, KeyError) as e:
+                self.send(chat_id, f"⚠ {e}\nGửi lại giá trị khác, hoặc bấm nút bất kỳ để huỷ.", self._reply_kb())
+                pend["expires"] = time.time() + 600
+                self._pending[chat_id] = pend
+                return
+            self._pending.pop(chat_id, None)
+            out = f"✅ {key} = {val}"
+            if self.engine.running():
+                out += "\n⚠ Engine đang chạy — bấm ⏹ Dừng rồi ▶️ Chạy để áp dụng."
+            self.send(chat_id, out, self._reply_kb())
+            self.send(chat_id, self._rules_text(), self._kb_rules())
+        else:
+            self._pending.pop(chat_id, None)
 
     def _cmd_add(self, chat_id: int, arg: str) -> None:
         if not arg:
-            self.send(chat_id, "Cách dùng: /add @username\nhoặc /add like:<link video>\nhoặc gửi nhiều dòng sau /add")
+            self._start_add_targets(chat_id)
             return
         rules = self.store.rules.snapshot()
         added, skipped, errors = self.store.targets.add_many(arg, rules)
@@ -512,7 +787,7 @@ class TelegramBot:
     def _cmd_acc(self, chat_id: int, arg: str) -> None:
         low = arg.strip().lower()
         if not low or low in ("list", "ls", "xem"):
-            self.send(chat_id, self._accounts_text(), self._kb_back())
+            self.send(chat_id, self._accounts_text(), self._kb_accounts())
             return
         if low.startswith("help") or low == "huongdan":
             self.send(
@@ -531,18 +806,9 @@ class TelegramBot:
         if low.startswith("add"):
             body = arg.strip()[3:].strip()
             if not body:
-                self.send(chat_id, "Thiếu nội dung. Ví dụ: /acc add tikfollowers|tk1\nHoặc gửi nhiều dòng sau /acc add")
+                self._start_add_accounts(chat_id)
                 return
-            added, errors = self.store.accounts.add_many(body)
-            out = [f"✅ Đã thêm {len(added)} tài khoản"]
-            for a in added:
-                out.append(f"+ {a.provider} | {a.name} | proxy={'có' if a.proxy else 'không'} | cap={'mặc định' if a.daily_cap is None else a.daily_cap}")
-            if errors:
-                out.append("Lỗi:")
-                out.extend(errors[:15])
-            if added and self.engine.running():
-                out.append("Engine đang chạy — /stop rồi /run để nạp tài khoản mới.")
-            self.send(chat_id, "\n".join(out), self._kb_back())
+            self._add_accounts(chat_id, body)
             return
         if low.startswith("del") or low.startswith("remove") or low.startswith("xoa"):
             body = arg.strip().split(None, 1)
@@ -562,7 +828,22 @@ class TelegramBot:
             self.send(chat_id, f"🔄 Đã nạp lại {len(self.store.accounts.list())} tài khoản từ đĩa.", self._kb_back())
             return
         self.send(chat_id, "Lệnh con không hợp lệ. Dùng: /acc list · /acc add ... · /acc del <tên|all>")
-        self.send(chat_id, self._accounts_text(), self._kb_back())
+        self.send(chat_id, self._accounts_text(), self._kb_accounts())
+
+    def _add_accounts(self, chat_id: int, body: str) -> None:
+        added, errors = self.store.accounts.add_many(body)
+        out = [f"✅ Đã thêm {len(added)} tài khoản"]
+        for a in added:
+            out.append(
+                f"+ {a.provider} | {a.name} | proxy={'có' if a.proxy else 'không'} | "
+                f"cap={'mặc định' if a.daily_cap is None else a.daily_cap}"
+            )
+        if errors:
+            out.append("Lỗi:")
+            out.extend(errors[:15])
+        if added and self.engine.running():
+            out.append("Engine đang chạy — bấm ⏹ Dừng rồi ▶️ Chạy để nạp tài khoản mới.")
+        self.send(chat_id, "\n".join(out), self._kb_back())
 
     def _cmd_set(self, chat_id: int, arg: str) -> None:
         if not arg:
@@ -622,7 +903,7 @@ class TelegramBot:
 
     def _restore_document(self, chat_id: int, doc: dict) -> None:
         if self.engine.running():
-            self.send(chat_id, "⏹ Engine đang chạy — gõ /stop trước khi khôi phục bản sao lưu.")
+            self.send(chat_id, "⏹ Engine đang chạy — bấm nút ⏹ Dừng trước khi khôi phục bản sao lưu.")
             return
         try:
             info = self.call("getFile", {"file_id": doc.get("file_id")}) or {}
@@ -634,7 +915,7 @@ class TelegramBot:
             r.raise_for_status()
             data = json.loads(r.content.decode("utf-8"))
             msg_out = self.store.import_bundle(data)
-            self.send(chat_id, "♻️ Khôi phục xong:\n" + msg_out + "\n\nGõ /menu → ▶️ Chạy để tiếp tục.", self._kb_main())
+            self.send(chat_id, "♻️ Khôi phục xong:\n" + msg_out + "\n\nBấm ▶️ Chạy trên bảng nút để tiếp tục.", self._kb_main())
         except Exception as e:  # noqa: BLE001
             self.send(chat_id, f"♻️ Khôi phục thất bại: {type(e).__name__}: {e}")
 
@@ -656,24 +937,69 @@ class TelegramBot:
                 self.edit(chat_id, mid, self._main_text(), self._kb_main())
             elif data == "m:targets":
                 self.answer_cb(cb_id)
-                kb = {"inline_keyboard": [
-                    [{"text": "🔄 Tải lại", "callback_data": "m:targets"}, {"text": "🧹 Xoá tất cả", "callback_data": "tgt:clear"}],
-                    [{"text": "⬅️ Menu", "callback_data": "m:main"}],
-                ]}
-                self.edit(chat_id, mid, self._targets_text(), kb)
+                self.edit(chat_id, mid, self._targets_text(), self._kb_targets())
             elif data == "m:accounts":
                 self.answer_cb(cb_id)
-                kb = {"inline_keyboard": [
-                    [{"text": "🔄 Tải lại", "callback_data": "m:accounts"}, {"text": "🧹 Xoá tất cả", "callback_data": "acc:clear"}],
-                    [{"text": "⬅️ Menu", "callback_data": "m:main"}],
-                ]}
-                self.edit(chat_id, mid, self._accounts_text(), kb)
+                self.edit(chat_id, mid, self._accounts_text(), self._kb_accounts())
             elif data == "m:providers":
                 self.answer_cb(cb_id)
                 self.edit(chat_id, mid, self._providers_text(), self._kb_providers())
             elif data == "m:rules":
                 self.answer_cb(cb_id)
-                self.edit(chat_id, mid, self._rules_text(), self._kb_back())
+                self.edit(chat_id, mid, self._rules_text(), self._kb_rules())
+            elif data == "act:add_targets":
+                self.answer_cb(cb_id, "Gửi danh sách mục tiêu…")
+                self._start_add_targets(chat_id)
+            elif data == "act:add_accounts":
+                self.answer_cb(cb_id, "Gửi danh sách tài khoản…")
+                self._start_add_accounts(chat_id)
+            elif data == "act:reset_usage":
+                self.answer_cb(cb_id)
+                self._ask_reset_usage(chat_id)
+            elif data == "act:help":
+                self.answer_cb(cb_id)
+                self.send(chat_id, self._help_text(), self._reply_kb())
+            elif data == "usage:reset_yes":
+                tik_core.usage_reset_today("all")
+                self.answer_cb(cb_id, "Đã reset hạn mức")
+                self.edit(chat_id, mid, "♻️ Đã đặt lại bộ đếm hạn mức hôm nay (tổng + web + tài khoản).", self._kb_back())
+            elif data == "usage:reset_no":
+                self.answer_cb(cb_id, "Đã huỷ")
+                self.edit(chat_id, mid, "Đã huỷ reset hạn mức.", self._kb_back())
+            elif data.startswith("cyc:"):
+                key = data.split(":", 1)[1]
+                rules = self.store.rules.snapshot()
+                if key == "mode":
+                    opts, cur = VALID_MODES, rules.mode
+                elif key == "video_mode":
+                    opts, cur = VALID_VIDEO_MODES, rules.video_mode
+                elif key == "sync":
+                    opts, cur = ("true", "false"), ("true" if rules.sync else "false")
+                else:
+                    opts, cur = (), ""
+                if not opts:
+                    self.answer_cb(cb_id, "Khoá lạ")
+                else:
+                    nxt = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else opts[0]
+                    val = self.store.rules.set(key, nxt)
+                    self.answer_cb(cb_id, f"✅ {key} = {val}")
+                    self.edit(chat_id, mid, self._rules_text(), self._kb_rules())
+            elif data.startswith("rule:edit:"):
+                key = data.split(":", 2)[2]
+                spec = RULES_SPEC.get(key)
+                if not spec or spec[0] not in ("int", "float"):
+                    self.answer_cb(cb_id, "Khoá này không sửa bằng ô nhập")
+                else:
+                    kind, lo, hi, _desc = spec
+                    cur = getattr(self.store.rules.snapshot(), key)
+                    self._pending[chat_id] = {"mode": "rule", "key": key, "expires": time.time() + 600}
+                    self.answer_cb(cb_id, f"Nhập {key}")
+                    self.send(
+                        chat_id,
+                        f"✏️ Nhập giá trị mới cho {key} (hiện tại {cur}, khoảng {lo:g}..{hi:g}).\n"
+                        "Gửi số trong tin nhắn tiếp theo — bấm nút bất kỳ để huỷ.",
+                        self._reply_kb(),
+                    )
             elif data == "act:run":
                 ok, out = self.engine.start()
                 self.answer_cb(cb_id, "▶️ Đang chạy" if ok else "⚠ Không chạy được")
@@ -713,6 +1039,30 @@ class TelegramBot:
                 except ValueError as e:
                     self.answer_cb(cb_id, str(e))
                 self.edit(chat_id, mid, self._providers_text(), self._kb_providers())
+            elif data == "tgt:add":
+                self.answer_cb(cb_id, "Gửi danh sách mục tiêu…")
+                self._start_add_targets(chat_id)
+            elif data == "acc:add":
+                self.answer_cb(cb_id, "Gửi danh sách tài khoản…")
+                self._start_add_accounts(chat_id)
+            elif data.startswith("tgt:del:"):
+                h = data.split(":", 2)[2]
+                hit = next((raw for raw in self.store.targets.list() if _h(raw) == h), None)
+                if hit is None:
+                    self.answer_cb(cb_id, "Mục tiêu không còn trong danh sách")
+                else:
+                    self.store.targets.remove(hit)
+                    self.answer_cb(cb_id, f"Đã xoá: {hit[:40]}")
+                self.edit(chat_id, mid, self._targets_text(), self._kb_targets())
+            elif data.startswith("acc:del:"):
+                h = data.split(":", 2)[2]
+                hit = next((a.name for a in self.store.accounts.list() if _h(a.name) == h), None)
+                if hit is None:
+                    self.answer_cb(cb_id, "Tài khoản không còn trong danh sách")
+                else:
+                    self.store.accounts.remove(hit)
+                    self.answer_cb(cb_id, f"Đã xoá tài khoản: {hit}")
+                self.edit(chat_id, mid, self._accounts_text(), self._kb_accounts())
             elif data == "tgt:clear":
                 self.answer_cb(cb_id)
                 kb = {"inline_keyboard": [
@@ -723,7 +1073,7 @@ class TelegramBot:
             elif data == "tgt:clear_yes":
                 n = self.store.targets.clear()
                 self.answer_cb(cb_id, f"Đã xoá {n} mục tiêu")
-                self.edit(chat_id, mid, self._targets_text(), self._kb_back())
+                self.edit(chat_id, mid, self._targets_text(), self._kb_targets())
             elif data == "acc:clear":
                 self.answer_cb(cb_id)
                 kb = {"inline_keyboard": [
@@ -734,7 +1084,7 @@ class TelegramBot:
             elif data == "acc:clear_yes":
                 n = self.store.accounts.clear()
                 self.answer_cb(cb_id, f"Đã xoá {n} tài khoản")
-                self.edit(chat_id, mid, self._accounts_text(), self._kb_back())
+                self.edit(chat_id, mid, self._accounts_text(), self._kb_accounts())
             else:
                 self.answer_cb(cb_id, "Nút không còn hiệu lực")
         except Exception as e:  # noqa: BLE001

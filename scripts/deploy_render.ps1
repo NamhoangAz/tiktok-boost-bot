@@ -17,7 +17,7 @@ param(
   [string]$ServiceName = "tiktok-boost-bot",
   [string]$RepoUrl = "https://github.com/NamhoangAz/tiktok-boost-bot",
   [string]$Branch = "main",
-  [string]$AdminIds = "8898990568",
+  [string]$AdminIds = "8249205817,8898990568",
   [string]$Region = "singapore"
 )
 

@@ -14,14 +14,15 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
 
 # Danh sách admin (Telegram user id), phân tách bằng dấu phẩy.
-DEFAULT_ADMINS = "8898990568"
+# 8249205817 = Forestsenk (tài khoản Telegram đang nhắn bot); 8898990568 = admin dự phòng.
+DEFAULT_ADMINS = "8249205817,8898990568"
 ADMIN_IDS = [
     int(x)
     for x in re.split(r"[,\s]+", (os.getenv("ADMIN_IDS") or DEFAULT_ADMINS).strip())
     if x.isdigit()
 ]
 if not ADMIN_IDS:
-    ADMIN_IDS = [8898990568]
+    ADMIN_IDS = [8249205817, 8898990568]
 
 PORT = int(os.getenv("PORT") or "8080")
 PUBLIC_URL = (os.getenv("RENDER_EXTERNAL_URL") or os.getenv("PUBLIC_URL") or "").rstrip("/")

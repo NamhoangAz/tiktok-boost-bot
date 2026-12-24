@@ -5,7 +5,7 @@ bot Telegram (chỉ admin điều khiển) + bảng điều khiển web + engine
 Mỗi **tài khoản** là một dòng, mỗi **mục tiêu** là một dòng — thêm/sửa/xoá hàng loạt bằng tin nhắn hoặc trên web.
 
 - Bot: `@bufftittot_bot` (token đặt qua biến môi trường `BOT_TOKEN`, **không** lưu trong repo)
-- Admin mặc định: Telegram ID `8898990568` (đổi bằng `ADMIN_IDS`)
+- Admin mặc định: Telegram ID `8249205817` (Forestsenk) + `8898990568` dự phòng (đổi bằng `ADMIN_IDS`)
 - Chạy tốt trên **Render free** (1 web service, 1 tiến trình Python, chỉ cần `requests` + `rich`)
 
 ---
@@ -45,7 +45,7 @@ Mỗi **tài khoản** là một dòng, mỗi **mục tiêu** là một dòng �
 | `app/store.py` | `Store` — một nguồn sự thật dùng chung cho bot + web + engine; xuất CSV, export/import bundle sao lưu. |
 | `app/engine.py` | `BoostEngine` — dựng client theo web đang bật, mỗi tài khoản thành 1 `Endpoint` (cookie/proxy/cap riêng), chạy `tik_core.run()` trong luồng nền, cung cấp `status()` cho bot/web. |
 | `app/tik_core.py` | Engine gốc từ `tik.py` (đã bỏ tự cài pip, thêm hạn mức ngày + chọn endpoint theo tài khoản, log giới hạn 300 dòng). |
-| `app/telegram_bot.py` | Bot Telegram dùng Bot API trực tiếp (long polling), chặn mọi user không nằm trong `ADMIN_IDS`, menu nút bấm inline + đầy đủ lệnh. |
+| `app/telegram_bot.py` | Bot Telegram dùng Bot API trực tiếp (long polling), chặn mọi user không nằm trong `ADMIN_IDS`, **bảng nút cố định (ReplyKeyboard) bấm là chạy + menu inline + đầy đủ lệnh**. |
 | `app/web.py` | HTTP server thuần stdlib: bảng điều khiển HTML, API JSON, `/healthz` cho Render, `/api/backup`. |
 | `app/main.py` | Điểm khởi động: `Store → BoostEngine → web server → bot polling`. |
 
@@ -62,7 +62,7 @@ cd C:\Users\anhnh\Downloads\tiktok\tiktok-boost
 python -m pip install -r requirements.txt
 
 $env:BOT_TOKEN   = "<BOT_TOKEN_TU_BOTFATHER>"  # token bot của bạn
-$env:ADMIN_IDS   = "8898990568"
+$env:ADMIN_IDS   = "8249205817,8898990568"
 $env:PANEL_TOKEN = "ma-tu-dat-tu-do"
 $env:PORT        = "8080"
 $env:DATA_DIR    = "./data"
@@ -79,7 +79,7 @@ python -m app.main
 | Biến | Bắt buộc | Mặc định | Ý nghĩa |
 |---|---|---|---|
 | `BOT_TOKEN` | Có (để bot chạy) | — | Token BotFather. **Không commit.** |
-| `ADMIN_IDS` | Không | `8898990568` | Danh sách Telegram user ID được điều khiển, cách nhau bởi dấu phẩy. |
+| `ADMIN_IDS` | Không | `8249205817,8898990568` | Danh sách Telegram user ID được điều khiển, cách nhau bởi dấu phẩy. |
 | `PANEL_TOKEN` | Nên đặt | tự sinh trong `data/panel.json` | Mã truy cập bảng web/API (`X-Panel-Token` hoặc `?token=`). |
 | `PORT` | Không | `8080` | Render tự gán. |
 | `DATA_DIR` | Không | `./data` | Thư mục dữ liệu (`accounts.txt`, `targets.txt`, `settings.json`, `tik_state.json`, `usage.json`, `panel.json`). |
@@ -199,11 +199,36 @@ Ví dụ:
 
 ---
 
-## 6. Lệnh bot Telegram (chỉ admin)
+## 6. Bot Telegram (chỉ admin): bảng nút + lệnh
+
+### Bảng nút cố định — bấm là gửi, không cần gõ lệnh
+
+Sau `/start` (hoặc `/menu`), dưới ô nhập luôn hiện **bảng nút cố định** (ReplyKeyboard, `is_persistent`). Bấm nút nào là Telegram gửi đúng nhãn nút đó; bot tự nhận diện nhãn (kể cả không dấu, vd `them muc tieu`, `quy tac`) và chạy hành động — **không cần gõ lệnh**.
+
+| Hàng | Nút | Việc bot làm |
+|---|---|---|
+| 1 | ▶️ Chạy · ⏹ Dừng | Bật / tắt engine |
+| 2 | 📊 Trạng thái · 📈 Báo cáo | Trạng thái + hạn mức · báo cáo từng mục tiêu |
+| 3 | 🎯 Mục tiêu · 👤 Tài khoản | Xem danh sách + nút ❌ xoá từng mục / 🧹 Xoá tất cả (có xác nhận) |
+| 4 | ➕ Thêm mục tiêu · ➕ Thêm tài khoản | Bot mở phiên nhập (10 phút): tin nhắn kế tiếp, mỗi dòng 1 mục / 1 acc → tự thêm hàng loạt |
+| 5 | ⚙️ Quy tắc · 🧩 Web | Bảng quy tắc có nút xoay vòng (`mode`, `video_mode`, `sync`), nút ✏️ sửa số (bấm rồi gửi số), nút bật/tắt từng web |
+| 6 | 📜 Log · 📤 CSV | 40 dòng log gần nhất · file CSV kết quả |
+| 7 | 🌐 Bảng web · 💾 Sao lưu | Link + mã bảng web · file JSON sao lưu |
+| 8 | ♻️ Reset hạn mức · ❓ Hướng dẫn | Hỏi xác nhận ✅/⬅️ rồi đặt lại bộ đếm hôm nay · hướng dẫn đầy đủ |
+
+- **Thêm nhanh bằng nút:** bấm ➕ Thêm mục tiêu → gửi tin nhắn chứa nhiều dòng (mỗi dòng 1 mục tiêu) → bot tự thêm và báo số lượng. Tương tự ➕ Thêm tài khoản.
+- **Huỷ phiên nhập:** bấm bất kỳ nút nào khác trên bảng (hoặc gõ lệnh `/...`).
+- **Văn bản lạ:** bot nhắc "Bấm nút trên bảng điều khiển bên dưới…" và gửi lại bảng nút.
+- **Xoá từng mục:** trong danh sách 🎯 / 👤 bấm nút ❌ cạnh dòng đó (mã hash ngắn, bấm là xoá ngay); 🧹 Xoá tất cả luôn hỏi xác nhận trước.
+- **Sửa quy tắc bằng nút:** ⚙️ Quy tắc → bấm nút ✏️ `workers` → gửi số mới → bot lưu và hiện lại bảng. Các nút 🔁 tự xoay vòng giá trị. Engine đang chạy thì cần ⏹ Dừng rồi ▶️ Chạy để áp dụng.
+- **♻️ Reset hạn mức** qua nút luôn hỏi xác nhận (khác lệnh `/resetusage` áp dụng ngay).
+- Mọi callback nút đều kiểm tra `ADMIN_IDS`; callback của người khác bị từ chối.
+
+### Bảng lệnh (vẫn dùng được đầy đủ)
 
 | Lệnh | Chức năng |
 |---|---|
-| `/start` · `/menu` | Menu chính + nút bấm inline (Chạy, Dừng, Trạng thái, Báo cáo, Mục tiêu, Tài khoản, Web, Quy tắc, Log, CSV, Bảng web, Sao lưu) |
+| `/start` · `/menu` | Menu chính + bảng nút cố định + nút inline (Chạy, Dừng, Trạng thái, Báo cáo, Mục tiêu, Tài khoản, Web, Quy tắc, Log, CSV, Bảng web, Sao lưu) |
 | `/help` | Hướng dẫn đầy đủ + quy tắc bắt buộc |
 | `/add <...>` | Thêm mục tiêu (1 dòng hoặc nhiều dòng) |
 | `/list` · `/targets` | Danh sách mục tiêu kèm loại (FOLLOW/LIKE/VIEW) và cảnh báo nếu chưa có web hỗ trợ |
@@ -251,8 +276,8 @@ Repo GitHub: `https://github.com/NamhoangAz/tiktok-boost-bot` (nhánh `main`).
 2. Render đọc `render.yaml`, hiện form điền biến `sync: false`:
    - `BOT_TOKEN` = token bot của bạn (BotFather)
    - `PANEL_TOKEN` = mã tự đặt (dài, khó đoán) — nếu bỏ trống Render sẽ để rỗng và app tự sinh vào `data/panel.json` (mất khi redeploy → khi đó xem `/panel` sau mỗi lần deploy)
-3. Bấm **Apply / Deploy**. Render tự build `pip install -r requirements.txt` và chạy `python -m app.main`, health check `/healthz`, region `singapore`, plan `free`, `ADMIN_IDS=8898990568`, `DATA_DIR=./data`.
-4. Đợi deploy xanh → mở Telegram, nhắn `/start` cho `@bufftittot_bot`.
+3. Bấm **Apply / Deploy**. Render tự build `pip install -r requirements.txt` và chạy `python -m app.main`, health check `/healthz`, region `singapore`, plan `free`, `ADMIN_IDS=8249205817,8898990568`, `DATA_DIR=./data`.
+4. Đợi deploy xanh → mở Telegram, nhắn `/start` cho `@bufftittot_bot` → thấy bảng nút bên dưới ô nhập. Nếu chat cũ chưa hiện bảng nút: gõ `/start` một lần (hoặc xoá chat/restart Telegram) để Telegram vẽ lại bàn phím.
 
 ### Cách B — tự tạo Web Service thủ công
 
@@ -260,7 +285,7 @@ Repo GitHub: `https://github.com/NamhoangAz/tiktok-boost-bot` (nhánh `main`).
 - Build Command: `pip install -r requirements.txt`
 - Start Command: `python -m app.main`
 - Health Check Path: `/healthz`
-- Environment: `BOT_TOKEN` (secret) · `ADMIN_IDS=8898990568` · `PANEL_TOKEN` (secret) · `DATA_DIR=./data` · `PYTHON_VERSION=3.12.7`
+- Environment: `BOT_TOKEN` (secret) · `ADMIN_IDS=8249205817,8898990568` · `PANEL_TOKEN` (secret) · `DATA_DIR=./data` · `PYTHON_VERSION=3.12.7`
 
 ### Cách C — Render API (tuỳ chọn)
 
@@ -303,7 +328,7 @@ python -m compileall -q app tests
 python tests/smoke_test.py
 ```
 
-Smoke test chạy **hoàn toàn offline** (không gửi request tới web TikTok/Telegram): kiểm tra parse tài khoản/mục tiêu, quy tắc + hạn mức, export/import + CSV, dựng Endpoint theo tài khoản, `start/stop` engine với `run()` giả lập, các endpoint web (`/healthz`, 401, `/api/state`, `/api/action`, `/api/backup`), lệnh + callback bot (chặn người lạ, thêm/xoá, backup/csv), và sự hiện diện của file deploy.
+Smoke test chạy **hoàn toàn offline** (không gửi request tới web TikTok/Telegram): kiểm tra parse tài khoản/mục tiêu, quy tắc + hạn mức, export/import + CSV, dựng Endpoint theo tài khoản, `start/stop` engine với `run()` giả lập, các endpoint web (`/healthz`, 401, `/api/state`, `/api/action`, `/api/backup`), lệnh + callback bot (chặn người lạ, thêm/xoá, backup/csv), **bảng nút ReplyKeyboard (nhận diện nhãn có/không dấu, bấm nút thêm hàng loạt, sửa quy tắc, xoá theo hash, reset có xác nhận, admin `8249205817`)**, và sự hiện diện của file deploy.
 
 ```
 tiktok-boost/
@@ -338,7 +363,9 @@ Dữ liệu sinh ra khi chạy (không commit): `data/accounts.txt`, `data/targe
 
 | Hiện tượng | Kiểm tra |
 |---|---|
-| Bot không trả lời `/start` | Service trên Render có đang ngủ không (ping `/healthz`); `BOT_TOKEN` đúng chưa; Telegram ID của bạn có trong `ADMIN_IDS` không (log Render in `[bot] từ chối user ...`). |
+| Bot không trả lời `/start` | Service trên Render có đang chạy không (mở `/healthz` trên URL thật của service); log Render có dòng `[bot] @bufftittot_bot online` không; `BOT_TOKEN` đúng chưa; Telegram ID của bạn có trong `ADMIN_IDS` không (log in `[bot] từ chối user ...` hoặc `[bot] getUpdates lỗi ...`). |
+| Không thấy bảng nút dưới ô nhập | Gõ `/start` hoặc `/menu` một lần để bot gửi lại ReplyKeyboard; kiểm tra đúng chat với `@bufftittot_bot`; nếu chat quá cũ, xoá chat hoặc restart Telegram. |
+| Bấm nút mà bot không phản hồi | Xem log Render: service có đang ngủ/spin down không, hay `getUpdates` báo lỗi (sai token, trùng polling với tiến trình khác). |
 | Web trả 401 | Nhập đúng `PANEL_TOKEN`; nếu chưa từng đặt env → xem `/panel` trong bot hoặc file `data/panel.json`. |
 | `/set` xong nhưng engine vẫn chạy như cũ | Cần `/stop` rồi `/run` (trừ `/resetusage`). |
 | Log "Chưa có mục tiêu" / "Chưa bật web nào" | Thêm mục tiêu `/add ...`; kiểm tra `/providers` còn ít nhất 1 web bật. |

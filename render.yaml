@@ -18,7 +18,7 @@ services:
       - key: BOT_TOKEN
         sync: false
       - key: ADMIN_IDS
-        value: "8898990568"
+        value: "8249205817,8898990568"
       - key: PANEL_TOKEN
         sync: false
       - key: DATA_DIR
