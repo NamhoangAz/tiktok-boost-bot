@@ -9,6 +9,7 @@ Mối nối giữa các phần:
 from __future__ import annotations
 
 import argparse
+import os
 import threading
 import time
 
@@ -42,7 +43,30 @@ def _reset_core() -> None:
     tik_core.LIVE_MODE = False
 
 
-def _build_client(provider: str, accounts: list[Account], rules: Rules):
+def _make_solver():
+    """Turnstile solver dùng chung cho mọi Endpoint (auto: CapMonster -> EzSolver -> Chrome/Camoufox)."""
+    mode = (os.getenv("TIK_TURNSTILE") or "auto").strip().lower() or "auto"
+    kw = dict(
+        capmonster_key=(os.getenv("CAPMONSTER_API_KEY") or "").strip(),
+        ezsolver_url=(os.getenv("EZSOLVER_URL") or "").strip(),
+        timeout=float(os.getenv("TIK_TURNSTILE_TIMEOUT") or "60"),
+        headless=(os.getenv("TIK_TURNSTILE_HEADLESS") or "").strip().lower() in ("1", "true", "yes", "on"),
+        hidden=(os.getenv("TIK_TURNSTILE_SHOW") or "").strip().lower() not in ("1", "true", "yes", "on"),
+        workers=int(os.getenv("TIK_TURNSTILE_WORKERS") or "0"),
+    )
+    try:
+        return tik_core.TurnstileSolver(mode=mode, **kw)
+    except Exception:
+        # vd mode=capmonster thiếu key / mode=ez-service thiếu URL -> thử auto rồi mới tắt
+        if mode == "off":
+            return tik_core.TurnstileSolver(mode="off")
+        try:
+            return tik_core.TurnstileSolver(mode="auto", **kw)
+        except Exception:
+            return tik_core.TurnstileSolver(mode="off")
+
+
+def _build_client(provider: str, accounts: list[Account], rules: Rules, hc_solver=None):
     meta = tik_core.PROVIDERS[provider]
     if provider == "leofame":
         cli = tik_core.LeofameTik(proxies=[], pool=max(32, int(rules.workers)))
@@ -56,6 +80,7 @@ def _build_client(provider: str, accounts: list[Account], rules: Rules):
                 pool=32,
                 timeout=25,
                 default_referer="/free-tiktok-followers",
+                hc_solver=hc_solver,
             )
             ep.s.headers.update(
                 {
@@ -81,6 +106,7 @@ def _build_client(provider: str, accounts: list[Account], rules: Rules):
         timeout=25,
         provider=provider,
         landings=meta["landings"],
+        hc_solver=hc_solver,
     )
     endpoints = []
     for acc in accounts:
@@ -92,6 +118,7 @@ def _build_client(provider: str, accounts: list[Account], rules: Rules):
             pool=max(64, int(rules.workers) * 2),
             timeout=25,
             default_referer=meta["landings"].get("follow", "/free-tiktok-followers"),
+            hc_solver=hc_solver,
         )
         ep.provider = provider
         ep.acct_name = acc.usage_key
@@ -117,6 +144,7 @@ class BoostEngine:
         self.finished_at = 0.0
         self.last_error = ""
         self.session_notes: list[str] = []
+        self._solver = None
 
     # ---------- vòng đời ----------
     def running(self) -> bool:
@@ -138,15 +166,22 @@ class BoostEngine:
             _reset_core()
             tik_core.STATE_FILE = str(self.store.state_path)
             tik_core.USAGE_FILE = str(self.store.usage_path)
+            tik_core.TOKEN_CACHE_FILE = str(self.store.dir / "tik_token_cache.json")
             tik_core.usage_load(tik_core.USAGE_FILE)
+            if self._solver is not None:
+                try:
+                    self._solver.close()
+                except Exception:
+                    pass
+            self._solver = _make_solver()
+            lines: list[str] = [f"• Turnstile: {self._solver.describe()}"]
 
             clients = {}
-            lines: list[str] = []
             for prov in providers:
                 accs = self.store.accounts.for_provider(prov)
                 if not accs:
                     accs = [Account(provider=prov, name=f"{prov}-anon")]
-                clients[prov] = _build_client(prov, accs, rules)
+                clients[prov] = _build_client(prov, accs, rules, self._solver)
                 lines.append(f"• {tik_core.PROVIDERS[prov]['name']}: {len(accs)} tài khoản")
             tik_core.CLIENTS.update(clients)
 
@@ -198,6 +233,12 @@ class BoostEngine:
                 tik_core.usage_save(force=True)
             except Exception:
                 pass
+            if self._solver is not None:
+                try:
+                    self._solver.close()
+                except Exception:
+                    pass
+                self._solver = None
 
     def stop(self, wait: float = 6.0) -> tuple[bool, str]:
         th = self._thread

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import random
 import re
 import time
 import unicodedata
@@ -103,18 +104,46 @@ class TelegramBot:
         self.store = store
         self.engine = engine
         self._session = requests.Session()
+        # Bỏ proxy env (vd HTTP_PROXY=127.0.0.1:42987) — proxy tạm trên máy làm getUpdates ReadTimeout.
+        self._session.trust_env = False
         self._stop = False
         self._pending: dict[int, dict] = {}   # chat_id -> {"mode": "targets"|"accounts"|"rule", "key": ..., "expires": ts}
+        self._last_log: dict[str, float] = {}
 
     # ================= Bot API cơ bản =================
-    def call(self, method: str, payload: dict | None = None, timeout: float = 40) -> dict | None:
+    def _redact(self, text: str) -> str:
+        s = str(text)
+        if self.token:
+            s = s.replace(self.token, "<BOT_TOKEN>")
+        return s
+
+    def _log(self, key: str, msg: str, interval: float = 30.0) -> None:
+        now = time.time()
+        if interval > 0 and now - self._last_log.get(key, 0.0) < interval:
+            return
+        self._last_log[key] = now
+        print(self._redact(msg), flush=True)
+
+    @staticmethod
+    def _tmo(timeout: float | tuple[float, float]) -> tuple[float, float]:
+        if isinstance(timeout, (tuple, list)) and len(timeout) == 2:
+            return float(timeout[0]), float(timeout[1])
+        t = float(timeout)
+        return min(8.0, t), max(t, 5.0)
+
+    def call(
+        self,
+        method: str,
+        payload: dict | None = None,
+        timeout: float | tuple[float, float] = (6.0, 20.0),
+    ) -> dict | None:
         if not self.token:
             return None
         try:
-            r = self._session.post(f"{self.base}/{method}", json=payload or {}, timeout=timeout)
+            r = self._session.post(f"{self.base}/{method}", json=payload or {}, timeout=self._tmo(timeout))
             return r.json()
         except Exception as e:  # noqa: BLE001
-            print(f"[bot] lỗi gọi {method}: {type(e).__name__}: {e}", flush=True)
+            self._log(f"call:{method}", f"[bot] lỗi gọi {method}: {type(e).__name__}: {e}", 30.0)
             return None
 
     def send(self, chat_id: int, text: str, reply_markup: dict | None = None) -> None:
@@ -171,27 +200,40 @@ class TelegramBot:
             print("[bot] thiếu BOT_TOKEN — không chạy bot", flush=True)
             return
         self.call("deleteMyCommands", {})   # tắt gợi ý lệnh khi gõ "/" — chỉ dùng bảng nút
+        self.call("deleteWebhook", {"drop_pending_updates": False})   # chỉ poll, tránh webhook cũ chặn getUpdates
         me = self.call("getMe") or {}
         uname = (me.get("result") or {}).get("username", "?")
         print(f"[bot] @{uname} online · admin={config.ADMIN_IDS}", flush=True)
         offset = 0
-        last_warn = 0.0
+        fails = 0
         while not self._stop:
             try:
                 res = self.call(
                     "getUpdates",
                     {"offset": offset, "timeout": 25, "allowed_updates": ["message", "callback_query"]},
-                    timeout=40,
+                    timeout=(8.0, 40.0),
                 )
                 if not res or not res.get("ok"):
-                    now = time.time()
-                    if now - last_warn > 30:
-                        desc = (res or {}).get("description") or "không có phản hồi"
-                        code = (res or {}).get("error_code") or "?"
-                        print(f"[bot] getUpdates lỗi {code}: {desc}", flush=True)
-                        last_warn = now
-                    time.sleep(3)
+                    fails += 1
+                    code = (res or {}).get("error_code") or "?"
+                    desc = self._redact(str((res or {}).get("description") or "không có phản hồi"))
+                    if code == 409:
+                        delay = min(20.0, 4.0 + fails) + random.uniform(0.0, 1.5)
+                        self._log("poll:409", f"[bot] getUpdates 409 (trùng poller cùng token?): {desc} — thử lại sau {delay:.0f}s", 45.0)
+                    elif code == 401:
+                        delay = 60.0
+                        self._log("poll:401", f"[bot] getUpdates 401 (BOT_TOKEN sai?): {desc}", 60.0)
+                    elif code == 502 or code == 503 or code == 504:
+                        delay = min(20.0, 2.0 + fails * 1.5) + random.uniform(0.0, 1.0)
+                        self._log(f"poll:{code}", f"[bot] Telegram {code}: {desc} — thử lại sau {delay:.0f}s", 20.0)
+                    else:
+                        delay = min(30.0, 1.5 * (1.6 ** min(fails, 6))) + random.uniform(0.0, 0.8)
+                        self._log(f"poll:{code}", f"[bot] getUpdates lỗi {code}: {desc} — thử lại sau {delay:.0f}s (lần {fails})", 15.0)
+                    time.sleep(delay)
                     continue
+                if fails:
+                    self._log("poll:recovered", f"[bot] Telegram ổn định lại sau {fails} lần lỗi", 0.0)
+                    fails = 0
                 for upd in res.get("result") or []:
                     offset = max(offset, int(upd.get("update_id", 0)) + 1)
                     try:
@@ -200,10 +242,12 @@ class TelegramBot:
                         elif "callback_query" in upd:
                             self._on_callback(upd["callback_query"])
                     except Exception as e:  # noqa: BLE001
-                        print(f"[bot] lỗi xử lý update: {type(e).__name__}: {e}", flush=True)
+                        self._log("update:err", f"[bot] lỗi xử lý update: {type(e).__name__}: {e}", 5.0)
             except Exception as e:  # noqa: BLE001
-                print(f"[bot] vòng polling lỗi: {type(e).__name__}: {e}", flush=True)
-                time.sleep(2)
+                fails += 1
+                delay = min(15.0, 1.5 * (1.5 ** min(fails, 5))) + random.uniform(0.0, 0.5)
+                self._log("poll:loop", f"[bot] vòng polling lỗi: {type(e).__name__}: {e} — thử lại sau {delay:.0f}s", 20.0)
+                time.sleep(delay)
 
     # ================= quyền truy cập =================
     @staticmethod

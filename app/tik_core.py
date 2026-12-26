@@ -5,23 +5,48 @@ Tự nhận diện mục tiêu:
 - Username / link profile TikTok -> tăng Follow
 - Link video / photo / Video ID -> tăng Like
 Có thể ép chế độ bằng `-m follow` hoặc `-m like`.
+
+Cloudflare / Turnstile:
+- Ép requests đi IPv4 (Cloudflare hay chặn IPv6 của mạng nhà).
+- Tự lấy /api/token?scope=tools và giải Turnstile human_check bằng:
+  * **Camoufox local** — code captcha local đã NHÚNG THẲNG trong file này
+    (không cần /root/fl hay module ngoài; chỉ cần package `camoufox` +
+    Xvfb khi chạy Linux). Đây là backend mặc định (`--turnstile auto`).
+  * Chrome thật qua nodriver (kiểu EzSolver), EzSolver service, hoặc
+    CapMonster Cloud — giữ nguyên làm fallback.
+- Mỗi request API gửi kèm X-Request-Token + X-Human-Check mới (token Turnstile
+  dùng 1 lần), tự retry khi gặp token_* / human_check.
+- Fast path: gọi thẳng /api/process (1 token) thay vì search + process; số thật
+  before/after lấy từ livecounts.nl.
 """
 from __future__ import annotations
 
 import argparse
+import asyncio
+import atexit
 from collections import deque
 import csv
 import datetime as dt
 import json
 import os
+import queue
 import random
 import re
+import shutil
+import socket
 import sys
 import threading
 import time
+from concurrent.futures import Future
+from urllib.parse import quote, urlparse
 
-import requests
-from requests.adapters import HTTPAdapter
+try:
+    import requests
+    from requests.adapters import HTTPAdapter
+except ImportError:
+    os.system(f"{sys.executable} -m pip install -q requests")
+    import requests
+    from requests.adapters import HTTPAdapter
 
 try:
     from rich import box
@@ -33,7 +58,18 @@ try:
 
     HAS_RICH = True
 except ImportError:
-    HAS_RICH = False
+    os.system(f"{sys.executable} -m pip install -q rich")
+    try:
+        from rich import box
+        from rich.console import Console, Group
+        from rich.live import Live
+        from rich.panel import Panel
+        from rich.table import Table
+        from rich.text import Text
+
+        HAS_RICH = True
+    except ImportError:
+        HAS_RICH = False
 
 BASE = "https://tikfollowers.com"
 LANDINGS = {
@@ -81,8 +117,145 @@ PROVIDERS = {
 STATE_FILE = "tik_state.json"
 LIST_FILE = "tt.txt"
 PROXY_FILE = "proxies.txt"
+TOKEN_CACHE_FILE = "tik_token_cache.json"
 DEFAULT_COOKIE = os.getenv("TIK_COOKIE", "")
 DEFAULT_TOKEN = os.getenv("TIK_TOKEN", "")
+
+# ---- livecounts.nl: số thật realtime, không tốn token Turnstile ----
+LIVECOUNTS_BASE = "https://livecounts.nl"
+_LC_CACHE: dict[str, tuple[float, dict | None]] = {}
+_LC_CACHE_LOCK = threading.Lock()
+_LC_INFLIGHT: dict[str, threading.Lock] = {}
+_LC_STATE_LOCK = threading.Lock()
+_LC_FAIL_STREAK = 0
+_LC_SKIP_UNTIL = 0.0
+_LC_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0"
+_LC_SESSION = requests.Session()
+_LC_SESSION.trust_env = False
+_LC_SESSION.headers.update(
+    {
+        "User-Agent": _LC_UA,
+        "Accept": "application/json",
+        "Referer": "https://livecounts.nl/tiktok-realtime/",
+    }
+)
+_LC_SESSION.mount("https://", HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=0))
+
+
+def _lc_get(path: str, timeout: tuple[float, float] | float = (3.0, 4.5)) -> dict | None:
+    global _LC_FAIL_STREAK, _LC_SKIP_UNTIL
+    now = time.time()
+    with _LC_STATE_LOCK:
+        if _LC_SKIP_UNTIL > now:
+            return None
+    try:
+        r = _LC_SESSION.get(LIVECOUNTS_BASE + path, timeout=timeout)
+        if r.status_code != 200:
+            with _LC_STATE_LOCK:
+                if r.status_code == 429 or r.status_code >= 500:
+                    _LC_FAIL_STREAK += 1
+                    if _LC_FAIL_STREAK >= 3:
+                        _LC_SKIP_UNTIL = time.time() + 60.0
+                        _LC_FAIL_STREAK = 0
+            return None
+        d = r.json()
+        with _LC_STATE_LOCK:
+            _LC_FAIL_STREAK = 0
+        return d if isinstance(d, dict) else None
+    except Exception:
+        with _LC_STATE_LOCK:
+            _LC_FAIL_STREAK += 1
+            if _LC_FAIL_STREAK >= 3:
+                _LC_SKIP_UNTIL = time.time() + 60.0
+                _LC_FAIL_STREAK = 0
+        return None
+
+
+def _lc_user_stats(username: str) -> dict | None:
+    """Trả {followers, likes, following, videos, name, checked_at} từ livecounts."""
+    u = clean_name(username).lower()
+    if not u or u.startswith("http"):
+        return None
+    key = "u:" + u
+    now = time.time()
+    with _LC_CACHE_LOCK:
+        hit = _LC_CACHE.get(key)
+        if hit and now - hit[0] < (8.0 if hit[1] is not None else 35.0):
+            return hit[1]
+    with _flight_lock(_LC_INFLIGHT, key):
+        now = time.time()
+        with _LC_CACHE_LOCK:
+            hit = _LC_CACHE.get(key)
+            if hit and now - hit[0] < (8.0 if hit[1] is not None else 35.0):
+                return hit[1]
+        q = quote(u, safe="")
+        live = _lc_get("/api/tiktok/live/%s?_=%d" % (q, int(now // 5))) or {}
+        base = {}
+        if live.get("followers") is None:
+            base = _lc_get("/api/tiktok/user/%s" % q) or {}
+        if not live and not base:
+            out = None
+        elif live.get("followers") is None and base.get("followers") is None:
+            out = None
+        else:
+            out = {
+                "followers": live.get("followers") if live.get("followers") is not None else base.get("followers"),
+                "likes": base.get("likes"),
+                "following": base.get("following"),
+                "videos": base.get("videos"),
+                "name": live.get("name") or base.get("name") or u,
+                "checked_at": live.get("checkedAt") or base.get("checkedAt") or "",
+            }
+        with _LC_CACHE_LOCK:
+            _LC_CACHE[key] = (time.time(), out)
+        return out
+
+
+def _lc_video_stats(username: str, aweme_id: str) -> dict | None:
+    """Trả {likes, views, shares, comments, aweme_id} của video từ livecounts."""
+    u = clean_name(username).lower()
+    vid = str(aweme_id or "").strip()
+    if not u or u.startswith("http") or not vid:
+        return None
+    key = "v:%s:%s" % (u, vid)
+    now = time.time()
+    with _LC_CACHE_LOCK:
+        hit = _LC_CACHE.get(key)
+        if hit and now - hit[0] < (8.0 if hit[1] is not None else 35.0):
+            return hit[1]
+    with _flight_lock(_LC_INFLIGHT, f"vlist:{u}"):
+        now = time.time()
+        with _LC_CACHE_LOCK:
+            hit = _LC_CACHE.get(key)
+            if hit and now - hit[0] < (8.0 if hit[1] is not None else 35.0):
+                return hit[1]
+        d = _lc_get("/api/tiktok/videos/%s" % quote(u, safe=""))
+        out = None
+        now_done = time.time()
+        if isinstance(d, dict):
+            with _LC_CACHE_LOCK:
+                for v in (d.get("videos") or []):
+                    v_id = str(v.get("id") or "")
+                    if not v_id:
+                        continue
+                    v_obj = {
+                        "aweme_id": v_id,
+                        "likes": v.get("likes"),
+                        "views": v.get("views"),
+                        "shares": v.get("shares"),
+                        "comments": v.get("comments"),
+                        "username": u,
+                        "checked_at": d.get("fetched_at") or "",
+                    }
+                    _LC_CACHE[f"v:{u}:{v_id}"] = (now_done, v_obj)
+                    if v_id == vid:
+                        out = v_obj
+        with _LC_CACHE_LOCK:
+            if out is None:
+                _LC_CACHE[key] = (now_done, None)
+        return out
+
+
 HEADERS = {
     "user-agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/156.0.0.0 Mobile Safari/537.36",
@@ -116,6 +289,7 @@ FL_CACHE_LOCK = threading.Lock()
 LIKE_CACHE_LOCK = threading.Lock()
 STAT_PACE_LOCK = threading.Lock()
 STATS_LOCK = threading.Lock()
+TOKEN_CACHE_LOCK = threading.Lock()
 LAST_SEND_AT = 0.0
 LAST_STAT_AT = 0.0
 LAST_SAVE_AT = 0.0
@@ -134,15 +308,15 @@ INFLIGHT_MAP_LOCK = threading.Lock()
 FL_INFLIGHT: dict[str, threading.Lock] = {}
 VIDEO_INFLIGHT: dict[str, threading.Lock] = {}
 STAT_SKIP_UNTIL: dict[str, float] = {}
-LOGS: deque[tuple[str, str, str]] = deque(maxlen=300)
+LOGS: deque[tuple[str, str, str]] = deque(maxlen=5)
 LIVE_MODE = False
 START_TIME = time.time()
 CONSOLE = Console(force_terminal=True, legacy_windows=False) if HAS_RICH else None
 WORKER_SEM: threading.Semaphore | None = None
 INFLIGHT_SEM: threading.Semaphore | None = None
-STAT_SEM = threading.Semaphore(6)
+STAT_SEM = threading.Semaphore(10)
 
-# ---------- hạn mức sử dụng trong ngày (luật cục bộ) ----------
+# ---------- đếm request trong ngày cho bot (chỉ để hiển thị, không giới hạn) ----------
 USAGE_LOCK = threading.Lock()
 USAGE = {"day": "", "accounts": {}, "providers": {}, "global": 0}
 USAGE_FILE = ""
@@ -253,6 +427,31 @@ def _usage_inc_global() -> None:
     usage_save()
 
 
+class _Stopped(RuntimeError):
+    """Ném ra khi STOP được bật để hủy nhanh các việc đang chờ."""
+
+
+def _sem_acquire_stop(sem, timeout: float = 0.2) -> bool:
+    if sem is None:
+        return True
+    while not STOP.is_set():
+        if sem.acquire(timeout=timeout):
+            return True
+    return False
+
+
+async def _async_acquire_stop(sem, timeout: float = 0.2) -> bool:
+    if sem is None:
+        return True
+    while not STOP.is_set():
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            continue
+    return False
+
+
 def _flight_lock(pool: dict[str, threading.Lock], key: str) -> threading.Lock:
     with INFLIGHT_MAP_LOCK:
         lk = pool.get(key)
@@ -272,9 +471,13 @@ def _ordered_stat_clients(self_cli: "Tik") -> list["Tik"]:
         if id(c) not in seen:
             seen.add(id(c))
             cands.append(c)
-    healthy = [c for c in cands if STAT_SKIP_UNTIL.get(c.provider, 0.0) <= now]
-    skipped = [c for c in cands if STAT_SKIP_UNTIL.get(c.provider, 0.0) > now]
-    return healthy + skipped
+    return [
+        c
+        for c in cands
+        if STAT_SKIP_UNTIL.get(c.provider, 0.0) <= now
+        and c.token_gate_until() <= now
+        and not any(getattr(ep, "hc_sitekey", "") for ep in c.endpoints)
+    ]
 
 
 def say(msg: str, level: str = "info") -> None:
@@ -412,7 +615,7 @@ def next_midnight() -> float:
 
 def sleep_until(epoch: float) -> None:
     while not STOP.is_set() and epoch > time.time():
-        STOP.wait(min(epoch - time.time(), 1))
+        STOP.wait(min(epoch - time.time(), 15.0))
 
 
 def jitter(opts, fixed: float, lo: float, hi: float) -> float:
@@ -490,11 +693,36 @@ class ApiError(Exception):
 
     cooldown = property(lambda s: s.code in ("cooldown", "rate_limited", "too_many_requests") or s.status == 429)
     daily = property(lambda s: bool(s.body.get("daily_limit")))
-    token_bad = property(lambda s: s.code in ("token_missing", "token_invalid", "token_expired") or s.status == 401)
+    token_bad = property(lambda s: s.code.startswith("token_") or s.status == 401)
+    human_check = property(lambda s: s.code == "human_check")
     not_found = property(
         lambda s: s.code in ("not_found", "user_not_found", "video_not_found", "bad_video") or s.status == 404
     )
     wake_at = property(lambda s: as_epoch(s.body.get("retry_at") or s.body.get("next_at")))
+
+
+class _FetchResponse:
+    """Response giả lập từ fetch trong Chrome thật (cùng interface tối thiểu với requests.Response)."""
+
+    def __init__(self, data: dict):
+        self.status_code = int(data.get("status") or 0)
+        self.headers = requests.structures.CaseInsensitiveDict(
+            {
+                "x-human-check": str(data.get("x_human_check") or ""),
+                "retry-after": str(data.get("retry_after") or ""),
+                "content-type": str(data.get("content_type") or ""),
+                "server": str(data.get("server") or ""),
+                "cf-mitigated": str(data.get("cf_mitigated") or ""),
+            }
+        )
+        self.text = str(data.get("body") or "")
+
+    @property
+    def ok(self) -> bool:
+        return 200 <= self.status_code < 300
+
+    def json(self):
+        return json.loads(self.text) if self.text else None
 
 
 def normalize_proxy(raw: str) -> str | None:
@@ -526,6 +754,1298 @@ def read_proxies(path: str | None) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+# ---------- Cloudflare: ép IPv4 + giải Turnstile human-check ----------
+TURNSTILE_ACTION = "api"
+
+
+def force_ipv4() -> None:
+    """Ép các kết nối urllib3/requests đi IPv4 (Cloudflare hay chặn IPv6 của mạng nhà)."""
+    if os.environ.get("TIK_IPV4", "1").strip().lower() in ("0", "false", "no", "off"):
+        return
+    try:
+        import urllib3.util.connection as _u3c
+
+        _u3c.allowed_gai_family = lambda: socket.AF_INET
+    except Exception:
+        pass
+
+
+force_ipv4()
+
+
+def _is_turnstile_sitekey(v: str | None) -> bool:
+    s = (v or "").strip()
+    return s.startswith("0x4A") or s.startswith("0x1") or s.startswith("1x000")
+
+
+def _find_chrome_exe() -> str:
+    if os.environ.get("CHROME_PATH"):
+        return os.environ["CHROME_PATH"]
+    cands = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/chromium",
+    ]
+    for p in cands:
+        if os.path.isfile(p):
+            return p
+    raise FileNotFoundError("Không tìm thấy Chrome — đặt CHROME_PATH hoặc dùng --turnstile capmonster")
+
+
+def _hide_chrome_windows(pid: int) -> int:
+    """Đẩy cửa sổ Chrome của pid ra ngoài màn hình và bỏ khỏi taskbar/Alt+Tab."""
+    if sys.platform != "win32" or not pid:
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        u32 = ctypes.windll.user32
+        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        gwl_exstyle = -20
+        ws_ex_toolwindow = 0x00000080
+        ws_ex_appwindow = 0x00040000
+        swp_nozorder = 0x0004
+        swp_noactivate = 0x0010
+        swp_framechanged = 0x0020
+        sw_show_noactivate = 4
+
+        get_long = getattr(u32, "GetWindowLongPtrW", u32.GetWindowLongW)
+        get_long.restype = ctypes.c_ssize_t
+        get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+        set_long = getattr(u32, "SetWindowLongPtrW", u32.SetWindowLongW)
+        set_long.restype = ctypes.c_ssize_t
+        set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        u32.EnumWindows.argtypes = [enum_proc, wintypes.LPARAM]
+        u32.EnumWindows.restype = wintypes.BOOL
+        u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u32.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint
+        ]
+        u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+
+        handled = 0
+
+        def cb(hwnd, _lparam):
+            nonlocal handled
+            wpid = wintypes.DWORD()
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+            if wpid.value != pid:
+                return True
+            cls = ctypes.create_unicode_buffer(128)
+            u32.GetClassNameW(hwnd, cls, 128)
+            if cls.value != "Chrome_WidgetWin_1":
+                return True
+            ex = get_long(hwnd, gwl_exstyle)
+            ex = (ex & ~ws_ex_appwindow) | ws_ex_toolwindow
+            set_long(hwnd, gwl_exstyle, ex)
+            u32.SetWindowPos(
+                hwnd,
+                None,
+                -32000,
+                -32000,
+                1280,
+                900,
+                swp_nozorder | swp_noactivate | swp_framechanged,
+            )
+            u32.ShowWindow(hwnd, sw_show_noactivate)
+            handled += 1
+            return True
+
+        u32.EnumWindows(enum_proc(cb), 0)
+        return handled
+    except Exception:
+        return 0
+
+
+def _get_foreground_window() -> int:
+    if sys.platform != "win32":
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        u32 = ctypes.windll.user32
+        u32.GetForegroundWindow.restype = wintypes.HWND
+        return int(u32.GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
+def _window_owner_pid(hwnd: int) -> int:
+    if sys.platform != "win32" or not hwnd:
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        u32 = ctypes.windll.user32
+        u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        pid = wintypes.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
+
+
+def _restore_foreground(prev_hwnd: int, owned_pid: int) -> bool:
+    """Nếu cửa sổ Chrome của solver đang giữ focus thì trả focus về cửa sổ người dùng trước đó."""
+    if sys.platform != "win32" or not prev_hwnd or not owned_pid:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        u32 = ctypes.windll.user32
+        u32.GetForegroundWindow.restype = wintypes.HWND
+        u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u32.SetForegroundWindow.restype = wintypes.BOOL
+        cur = int(u32.GetForegroundWindow() or 0)
+        if not cur or _window_owner_pid(cur) != owned_pid:
+            return False
+        if _window_owner_pid(prev_hwnd) == 0:
+            return False
+        # Chrome vừa mở cửa sổ nên Windows đang khoá foreground; tap Alt để mở khoá rồi trả lại.
+        u32.keybd_event(0x12, 0, 0, 0)
+        u32.keybd_event(0x12, 0, 2, 0)
+        time.sleep(0.02)
+        u32.SetForegroundWindow(prev_hwnd)
+        time.sleep(0.04)
+        if _get_foreground_window() == prev_hwnd:
+            return True
+    except Exception:
+        pass
+    try:
+        k32 = ctypes.windll.kernel32
+        fg = _get_foreground_window()
+        if not fg or _window_owner_pid(fg) != owned_pid:
+            return False
+        tid_cur = k32.GetCurrentThreadId()
+        tid_fg = ctypes.windll.user32.GetWindowThreadProcessId(fg, None)
+        if tid_fg and tid_fg != tid_cur:
+            ctypes.windll.user32.AttachThreadInput(tid_cur, tid_fg, True)
+            ctypes.windll.user32.BringWindowToTop(prev_hwnd)
+            ctypes.windll.user32.SetForegroundWindow(prev_hwnd)
+            ctypes.windll.user32.AttachThreadInput(tid_cur, tid_fg, False)
+        return _get_foreground_window() == prev_hwnd
+    except Exception:
+        return False
+
+
+def _auto_turnstile_workers() -> int:
+    """Chọn số lane Chrome theo CPU/RAM: VPS 2 vCPU/2GB chỉ nên 1 lane (nhiều lane tốn RAM, không nhanh hơn)."""
+    cpus = os.cpu_count() or 1
+    ram_gb = 0.0
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class _MS(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _MS()
+            st.dwLength = ctypes.sizeof(_MS)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                ram_gb = st.ullTotalPhys / float(1024 ** 3)
+    except Exception:
+        ram_gb = 0.0
+    if cpus <= 4 or (0.0 < ram_gb < 15.0):
+        return 1
+    if cpus >= 8 and ram_gb >= 15.0:
+        return 2
+    return 1
+
+
+class _SolverLane:
+    __slots__ = ("page", "origin")
+
+    def __init__(self, page):
+        self.page = page
+        self.origin = ""
+
+
+class _LocalEzTurnstile:
+    """Giải Turnstile bằng Chrome thật qua nodriver (theo EzSolver/solver.py).
+
+    Mỗi lane là 1 cửa sổ Chrome riêng (ẩn ngoài màn hình, không lên taskbar).
+    Nhiều tab trong cùng 1 cửa sổ bị Chrome coi là background (visibilityState=hidden)
+    nên Turnstile treo khi re-render; cửa sổ riêng luôn visible và giải song song được.
+    """
+
+    CHROME_ARGS = [
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-extensions",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--disable-breakpad",
+        "--disable-component-update",
+        "--disable-domain-reliability",
+        "--disable-sync",
+        "--disable-translate",
+        "--mute-audio",
+        "--disk-cache-size=33554432",
+        "--js-flags=--max-old-space-size=256",
+        "--disable-blink-features=AutomationControlled",
+    ]
+    HIDDEN_ARGS = [
+        "--window-position=-32000,-32000",
+        "--window-size=1280,900",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-features=CalculateNativeWinOcclusion",
+    ]
+    SOLVE_PATH = "/robots.txt"
+
+    def __init__(self, timeout: float = 60.0, headless: bool = False, hidden: bool = True, workers: int = 3):
+        self.timeout = float(timeout)
+        self.headless = bool(headless)
+        self.hidden = bool(hidden) and not self.headless
+        self.workers = max(1, int(workers or 1))
+        self._lock = threading.Lock()
+        self._loop = None
+        self._browser = None
+        self._lanes: list[_SolverLane] = []
+        self._idle: list[_SolverLane] = []
+        self._init_lock = None
+        self._create_lock = None
+        self._sem = None
+        self._fg_prev = 0
+        self._profile_dir = os.path.join(
+            os.environ.get("TEMP") or os.environ.get("TMP") or "/tmp",
+            f"tik_ts_profile_{os.getpid()}_{int(time.time() * 1000)}",
+        )
+
+    def _ensure_loop(self):
+        if self._loop is not None:
+            return
+        with self._lock:
+            if self._loop is not None:
+                return
+            loop = asyncio.new_event_loop()
+            th = threading.Thread(target=self._run_loop, args=(loop,), daemon=True, name="tik-turnstile")
+            th.start()
+            self._loop = loop
+
+    @staticmethod
+    def _run_loop(loop):
+        asyncio.set_event_loop(loop)
+        loop.run_forever()
+
+    def solve(self, sitekey: str, siteurl: str, action: str = TURNSTILE_ACTION, timeout: float | None = None) -> str:
+        self._ensure_loop()
+        t = float(timeout or self.timeout)
+        fut = asyncio.run_coroutine_threadsafe(self._solve_async(sitekey, siteurl, action, t), self._loop)
+        try:
+            token = str(fut.result(timeout=t + 60.0) or "")
+        except Exception:
+            fut.cancel()
+            raise
+        if not token:
+            raise RuntimeError("Turnstile trả về token rỗng")
+        return token
+
+    def fetch_api_token(self, siteurl: str, timeout: float = 20.0) -> dict:
+        """Lấy /api/token?scope=tools bằng chính Chrome thật (fetch same-origin, kèm cookie request_binding)."""
+        self._ensure_loop()
+        t = max(6.0, float(timeout or 20.0))
+        fut = asyncio.run_coroutine_threadsafe(self._fetch_api_token_async(siteurl, t), self._loop)
+        try:
+            return fut.result(timeout=t + 6.0) or {}
+        except Exception:
+            fut.cancel()
+            raise
+
+    async def _fetch_api_token_async(self, siteurl: str, timeout: float) -> dict:
+        try:
+            import nodriver as uc
+            from nodriver import cdp
+        except ImportError as e:
+            raise RuntimeError("Chưa cài nodriver — chạy: pip install nodriver") from e
+
+        u = urlparse(siteurl)
+        origin = f"{u.scheme}://{u.netloc}"
+        await self._ensure_browser(uc)
+        lane = None
+        acquired = False
+        try:
+            if not await _async_acquire_stop(self._sem):
+                raise _Stopped("Đã dừng")
+            acquired = True
+            lane = await self._acquire_lane()
+            page = lane.page
+            await self._goto_origin(lane, origin, timeout)
+            js = """
+            (async () => {
+                try {
+                    const r = await fetch('/api/token?scope=tools', {
+                        method: 'GET',
+                        credentials: 'include',
+                        cache: 'no-store',
+                        headers: {
+                            'accept': 'application/json, text/plain, */*',
+                            'cache-control': 'no-cache'
+                        }
+                    });
+                    const body = await r.text();
+                    return JSON.stringify({
+                        status: r.status,
+                        x_human_check: r.headers.get('x-human-check') || '',
+                        retry_after: r.headers.get('retry-after') || '',
+                        content_type: r.headers.get('content-type') || '',
+                        server: r.headers.get('server') || '',
+                        body: body
+                    });
+                } catch (e) {
+                    return JSON.stringify({status: 0, error: String(e)});
+                }
+            })()
+            """
+            if STOP.is_set():
+                raise _Stopped("Đã dừng")
+            raw = await asyncio.wait_for(self._ev(page, js), timeout=timeout)
+            if isinstance(raw, dict):
+                data = dict(raw)
+            else:
+                try:
+                    data = json.loads(str(raw or "{}"))
+                except ValueError:
+                    data = {"status": 0, "error": f"bad eval: {str(raw)[:120]}"}
+            cookies: dict[str, str] = {}
+            if int(data.get("status") or 0) == 200:
+                try:
+                    cks = await page.send(cdp.network.get_cookies(urls=[origin + "/api/token?scope=tools"]))
+                    for c in cks or []:
+                        nm = str(getattr(c, "name", "") or "")
+                        if nm:
+                            cookies[nm] = str(getattr(c, "value", "") or "")
+                except Exception:
+                    cookies = {}
+                if not cookies:
+                    try:
+                        cks = await page.send(cdp.storage.get_cookies())
+                        host = (u.hostname or "").lower()
+                        for c in cks or []:
+                            dom = str(getattr(c, "domain", "") or "").lstrip(".").lower()
+                            if dom == host and str(getattr(c, "path", "") or "").startswith("/api"):
+                                cookies[str(c.name)] = str(c.value or "")
+                    except Exception:
+                        pass
+            data["cookies"] = cookies
+            return data
+        except Exception:
+            if self._browser is not None and getattr(self._browser, "stopped", False):
+                await self._reset()
+            raise
+        finally:
+            if lane is not None and lane in self._lanes:
+                self._idle.append(lane)
+            if acquired and self._sem is not None:
+                self._sem.release()
+
+    def fetch_api(
+        self,
+        siteurl: str,
+        path: str,
+        payload: dict | None = None,
+        method: str = "POST",
+        headers: dict | None = None,
+        referrer: str = "",
+        timeout: float = 20.0,
+    ) -> dict:
+        """Gửi request API bằng chính Chrome thật (same-origin fetch, kèm cookie + header human_check)."""
+        self._ensure_loop()
+        t = max(6.0, float(timeout or 20.0))
+        fut = asyncio.run_coroutine_threadsafe(
+            self._fetch_api_async(siteurl, path, payload, method, headers or {}, referrer, t), self._loop
+        )
+        try:
+            return fut.result(timeout=t + 6.0) or {}
+        except Exception:
+            fut.cancel()
+            raise
+
+    async def _fetch_api_async(self, siteurl, path, payload, method, headers, referrer, timeout) -> dict:
+        try:
+            import nodriver as uc
+        except ImportError as e:
+            raise RuntimeError("Chưa cài nodriver — chạy: pip install nodriver") from e
+
+        u = urlparse(siteurl)
+        origin = f"{u.scheme}://{u.netloc}"
+        ref = ""
+        if referrer:
+            ru = urlparse(referrer)
+            if f"{ru.scheme}://{ru.netloc}" == origin:
+                ref = referrer
+        await self._ensure_browser(uc)
+        lane = None
+        acquired = False
+        try:
+            if not await _async_acquire_stop(self._sem):
+                raise _Stopped("Đã dừng")
+            acquired = True
+            lane = await self._acquire_lane()
+            await self._goto_origin(lane, origin, timeout)
+            clean_headers: dict[str, str] = {}
+            for k, v in (headers or {}).items():
+                lk = str(k).lower()
+                if lk in (
+                    "accept",
+                    "content-type",
+                    "referer",
+                    "referrer",
+                    "origin",
+                    "cookie",
+                    "host",
+                    "content-length",
+                    "connection",
+                ):
+                    continue
+                if lk.startswith("sec-"):
+                    continue
+                clean_headers[str(k)] = str(v)
+            clean_headers["accept"] = "application/json, text/plain, */*"
+            if payload is not None:
+                clean_headers["content-type"] = "application/json"
+            parts = [
+                "(async () => { try {",
+                "const r = await fetch(" + json.dumps(str(path)) + ", {",
+                "method: " + json.dumps(str(method or "POST").upper()) + ",",
+                "credentials: 'include', cache: 'no-store',",
+                "headers: " + json.dumps(clean_headers) + ",",
+            ]
+            if payload is not None:
+                parts.append("body: " + json.dumps(json.dumps(payload)) + ",")
+            if ref:
+                parts.append("referrer: " + json.dumps(ref) + ",")
+            parts.append(
+                "}); const body = await r.text();"
+                " return JSON.stringify({status: r.status,"
+                " x_human_check: r.headers.get('x-human-check') || '',"
+                " retry_after: r.headers.get('retry-after') || '',"
+                " content_type: r.headers.get('content-type') || '',"
+                " server: r.headers.get('server') || '',"
+                " cf_mitigated: r.headers.get('cf-mitigated') || '',"
+                " body: body});"
+                " } catch (e) { return JSON.stringify({status: 0, error: String(e)}); } })()"
+            )
+            js = "\n".join(parts)
+            if STOP.is_set():
+                raise _Stopped("Đã dừng")
+            raw = await asyncio.wait_for(self._ev(lane.page, js), timeout=timeout)
+            if isinstance(raw, dict):
+                return raw
+            try:
+                return json.loads(str(raw or "{}"))
+            except ValueError:
+                return {"status": 0, "error": f"bad eval: {str(raw)[:120]}"}
+        except Exception:
+            if self._browser is not None and getattr(self._browser, "stopped", False):
+                await self._reset()
+            raise
+        finally:
+            if lane is not None and lane in self._lanes:
+                self._idle.append(lane)
+            if acquired and self._sem is not None:
+                self._sem.release()
+
+    def _hide_browser_window_now(self) -> int:
+        if not self.hidden or sys.platform != "win32" or self._browser is None:
+            return 0
+        pid = int(getattr(self._browser, "_process_pid", 0) or 0)
+        return _hide_chrome_windows(pid) if pid else 0
+
+    async def _hide_browser_windows(self, expect: int = 1) -> None:
+        if not self.hidden or sys.platform != "win32":
+            return
+        deadline = time.time() + 4.0
+        while time.time() < deadline:
+            if self._hide_browser_window_now() >= expect:
+                return
+            await asyncio.sleep(0.08)
+
+    def _remember_user_foreground(self, pid: int = 0) -> None:
+        fg = _get_foreground_window()
+        if fg and (not pid or _window_owner_pid(fg) != pid):
+            self._fg_prev = fg
+
+    def _restore_user_foreground(self) -> bool:
+        if not self.hidden or sys.platform != "win32" or self._browser is None or not self._fg_prev:
+            return False
+        pid = int(getattr(self._browser, "_process_pid", 0) or 0)
+        return _restore_foreground(self._fg_prev, pid) if pid else False
+
+    async def _ensure_browser(self, uc):
+        if self._init_lock is None:
+            self._init_lock = asyncio.Lock()
+            self._create_lock = asyncio.Lock()
+            self._sem = asyncio.Semaphore(self.workers)
+        async with self._init_lock:
+            browser = self._browser
+            if browser is not None and not getattr(browser, "stopped", False):
+                return
+            if browser is not None:
+                await self._reset()
+            os.makedirs(self._profile_dir, exist_ok=True)
+            args = list(self.CHROME_ARGS)
+            if self.hidden:
+                args.extend(self.HIDDEN_ARGS)
+            if self.hidden:
+                self._remember_user_foreground()
+            self._browser = await uc.start(
+                browser_executable_path=_find_chrome_exe(),
+                headless=self.headless,
+                user_data_dir=self._profile_dir,
+                browser_args=args,
+            )
+            if self.hidden:
+                await self._hide_browser_windows(expect=1)
+                await asyncio.sleep(0.08)
+                self._restore_user_foreground()
+
+    async def _create_lane(self) -> _SolverLane:
+        if self.hidden:
+            pid = int(getattr(self._browser, "_process_pid", 0) or 0)
+            self._remember_user_foreground(pid)
+        if not self._lanes:
+            page = await self._browser.get("about:blank")
+        else:
+            page = await self._browser.get("about:blank", new_window=True)
+        lane = _SolverLane(page)
+        self._lanes.append(lane)
+        if self.hidden:
+            await self._hide_browser_windows(expect=len(self._lanes))
+            await asyncio.sleep(0.08)
+            self._restore_user_foreground()
+        return lane
+
+    async def _acquire_lane(self) -> _SolverLane:
+        if self._idle:
+            return self._idle.pop()
+        async with self._create_lock:
+            if self._idle:
+                return self._idle.pop()
+            return await self._create_lane()
+
+    async def _solve_async(self, sitekey, siteurl, action, timeout):
+        try:
+            import nodriver as uc
+        except ImportError as e:
+            raise RuntimeError("Chưa cài nodriver — chạy: pip install nodriver") from e
+        await self._ensure_browser(uc)
+        if not await _async_acquire_stop(self._sem):
+            raise _Stopped("Đã dừng")
+        lane = None
+        try:
+            lane = await self._acquire_lane()
+            try:
+                return await self._solve_on_lane(lane, sitekey, siteurl, action, timeout)
+            except Exception:
+                if self._browser is not None and getattr(self._browser, "stopped", False):
+                    await self._reset()
+                raise
+        finally:
+            if lane is not None and lane in self._lanes:
+                self._idle.append(lane)
+            self._sem.release()
+
+    async def _reset(self):
+        try:
+            if self._browser is not None:
+                self._browser.stop()
+        except Exception:
+            pass
+        self._browser = None
+        self._lanes = []
+        self._idle = []
+
+    @staticmethod
+    async def _ev(page, expr: str):
+        return await page.evaluate(expr, await_promise=True, return_by_value=True)
+
+    async def _goto_origin(self, lane: _SolverLane, origin: str, timeout: float) -> None:
+        if lane.origin == origin:
+            return
+        try:
+            await asyncio.wait_for(
+                lane.page.get(origin + self.SOLVE_PATH), timeout=min(15.0, max(8.0, float(timeout)))
+            )
+        except asyncio.TimeoutError:
+            pass
+        deadline = time.time() + 3.0
+        href = ""
+        while True:
+            try:
+                href = str(await self._ev(lane.page, "location.href") or "")
+            except Exception:
+                href = ""
+            if href.startswith(origin) or time.time() >= deadline:
+                break
+            await asyncio.sleep(0.15)
+        if not href.startswith(origin):
+            lane.origin = ""
+            raise RuntimeError(f"Chrome chưa mở được {origin} (đang ở {href[:80]})")
+        lane.origin = origin
+        await asyncio.sleep(0.2)
+
+    async def _solve_on_lane(self, lane: _SolverLane, sitekey: str, siteurl: str, action: str, timeout: float) -> str:
+        u = urlparse(siteurl)
+        origin = f"{u.scheme}://{u.netloc}"
+        page = lane.page
+        await self._goto_origin(lane, origin, timeout)
+
+        inject = """
+        (() => {
+            window._tsToken = null;
+            window._tsError = null;
+            window._tsInteractive = false;
+            try {
+                if (window._tsWidget && window.turnstile) window.turnstile.remove(window._tsWidget);
+            } catch (e) {}
+            const old = document.getElementById('_ts_box');
+            if (old) old.remove();
+            const wrap = document.createElement('div');
+            wrap.id = '_ts_box';
+            wrap.style = 'position:fixed;top:12px;left:12px;z-index:2147483647;width:300px;min-height:65px;background:#fff;color:#000;';
+            (document.body || document.documentElement).appendChild(wrap);
+            window._tsLoad = function () {
+                try {
+                    window._tsWidget = turnstile.render('#_ts_box', {
+                        sitekey: '__SITEKEY__',
+                        action: '__ACTION__',
+                        callback: function (t) { window._tsToken = t; },
+                        'error-callback': function (c) { window._tsError = String(c); },
+                        'before-interactive-callback': function () { window._tsInteractive = true; }
+                    });
+                } catch (e) { window._tsError = 'EX ' + e; }
+            };
+            if (window.turnstile) {
+                window._tsLoad();
+            } else {
+                const s = document.createElement('script');
+                s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?onload=_tsLoad&render=explicit';
+                s.async = true;
+                s.onerror = function () { window._tsError = 'SCRIPT_LOAD_FAIL'; };
+                document.head.appendChild(s);
+            }
+        })()
+        """.replace("__SITEKEY__", sitekey).replace("__ACTION__", action or "")
+        await self._ev(page, inject)
+
+        rect_js = """
+        JSON.stringify((() => {
+            const out = [];
+            const walk = (root) => {
+                if (!root || !root.querySelectorAll) return;
+                for (const el of root.querySelectorAll('*')) {
+                    if (el.tagName === 'IFRAME') {
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 40 && r.height > 20) out.push({x:r.x, y:r.y, w:r.width, h:r.height});
+                    }
+                    if (el.shadowRoot) walk(el.shadowRoot);
+                }
+            };
+            walk(document.getElementById('_ts_box'));
+            return out;
+        })())
+        """
+        state_js = "JSON.stringify({token: window._tsToken, error: window._tsError, interactive: !!window._tsInteractive})"
+
+        started = time.time()
+        deadline = started + timeout
+        last_click = 0.0
+        clicks = 0
+        while time.time() < deadline:
+            if STOP.is_set():
+                raise _Stopped("Đã dừng")
+            raw = await self._ev(page, state_js)
+            try:
+                st = json.loads(raw) if raw else {}
+            except Exception:
+                st = {}
+            if st.get("error"):
+                err = str(st["error"])
+                desc = {
+                    "110100": "sitekey không hợp lệ",
+                    "110110": "sitekey không tồn tại",
+                    "110200": "domain không được phép với sitekey",
+                    "110600": "challenge hết hạn",
+                    "110620": "interaction hết hạn",
+                    "200500": "iframe Turnstile không tải được",
+                }.get(err, "")
+                raise RuntimeError(f"Turnstile lỗi {err}{(' — ' + desc) if desc else ''}")
+            if st.get("token"):
+                return str(st["token"])
+            now = time.time()
+            # Widget thường tự pass sau ~3s; chỉ click nếu Turnstile đòi tương tác hoặc treo lâu
+            if (st.get("interactive") or (now - started) > 4.5) and clicks < 5 and now - last_click > 4.0:
+                rects = []
+                try:
+                    rr = await self._ev(page, rect_js)
+                    rects = json.loads(rr) if rr else []
+                except Exception:
+                    rects = []
+                if rects:
+                    r = rects[0]
+                    cx = float(r["x"]) + min(28.0, max(14.0, float(r["w"]) * 0.15))
+                    cy = float(r["y"]) + float(r["h"]) / 2.0
+                else:
+                    cx, cy = 38.0, 44.0
+                try:
+                    await page.mouse_move(cx - 70, cy - 18)
+                    await asyncio.sleep(0.15)
+                    await page.mouse_move(cx, cy)
+                    await asyncio.sleep(0.1)
+                    await page.mouse_click(cx, cy)
+                except Exception:
+                    pass
+                clicks += 1
+                last_click = now
+            await asyncio.sleep(0.3)
+        raise TimeoutError(f"Turnstile không có token sau {timeout:.0f}s")
+
+    def close(self):
+        loop = self._loop
+        if loop is None:
+            return
+        try:
+            fut = asyncio.run_coroutine_threadsafe(self._reset(), loop)
+            fut.result(timeout=6)
+        except Exception:
+            pass
+        try:
+            loop.call_soon_threadsafe(loop.stop)
+        except Exception:
+            pass
+        self._loop = None
+        self._init_lock = None
+        self._create_lock = None
+        self._sem = None
+        for _ in range(6):
+            shutil.rmtree(self._profile_dir, ignore_errors=True)
+            if not os.path.exists(self._profile_dir):
+                break
+            time.sleep(0.3)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# LOCAL CAPTCHA (Camoufox) — nhúng từ fl/turnstile_camoufox.py
+# Tự đủ trong tik.py: không cần /root/fl hay module ngoài; chỉ cần package
+# `camoufox` (+ playwright) và Xvfb khi chạy headful trên Linux.
+# Worker thread giữ 1 browser + 1 page ấm, tái sử dụng qua nhiều token.
+# ═══════════════════════════════════════════════════════════════════════════
+_CAMO_PAGE_SCRIPT = r"""
+(function(){
+  var SITEKEY = __SITEKEY__, ACTION = __ACTION__;
+  var state = document.getElementById("fl-ts-state");
+  function setState(obj){ if (state) state.textContent = JSON.stringify(obj); }
+  setState({status: "loading"});
+  function start(){
+    try {
+      setState({status: "rendering"});
+      if (window.__flWidget !== undefined && window.__flWidget !== null) {
+        try { window.turnstile.remove(window.__flWidget); } catch(e) {}
+        window.__flWidget = null;
+      }
+      var d = document.getElementById("fl-ts-box");
+      window.__flWidget = window.turnstile.render(d, {
+        sitekey: SITEKEY,
+        action: ACTION,
+        callback: function(t){ setState({status: "token", token: t}); },
+        "error-callback": function(e){ setState({status: "error", error: String(e)}); },
+        "expired-callback": function(){}
+      });
+    } catch(e) {
+      setState({status: "error", error: "throw:" + (e && e.message ? e.message : String(e))});
+    }
+  }
+  if (window.turnstile && window.turnstile.render) { start(); }
+  else {
+    var s = document.createElement("script");
+    s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    s.async = true;
+    s.onload = start;
+    s.onerror = function(){ setState({status: "error", error: "api.js load error"}); };
+    (document.head || document.documentElement).appendChild(s);
+  }
+})();
+"""
+
+# Các điểm click tương đối so với góc trên-trái của hộp widget.
+# Turnstile thường cần click vào checkbox/khung; click giữa hộp là hiệu quả nhất.
+_CAMO_CLICK_POINTS = [
+    (30, 30), (20, 30), (40, 35), (60, 35), (100, 35), (140, 40),
+    (30, 30), (40, 35), (60, 35), (100, 35), (140, 40), (140, 40),
+]
+
+def _camo_log(msg: str) -> None:
+    if os.environ.get("FL_TURNSTILE_VERBOSE", "1").strip().lower() not in ("0", "false", "no", "off"):
+        sys.stderr.write("[turnstile-camoufox] %s\n" % msg)
+        sys.stderr.flush()
+
+
+_CAMO_LOCK = threading.Lock()
+_CAMO_QUEUE = None
+_CAMO_THREAD = None
+_CAMO_WORKER_GUARD = threading.Lock()
+_CAMO_IDLE_TIMEOUT = float(os.environ.get("FL_CAMOUFOX_IDLE", "") or 75)
+_CAMO_MAX_ATTEMPTS = 2
+
+
+def _camo_worker_loop(q):
+    """1 thread sở hữu 1 Camoufox + 1 page, tái sử dụng qua nhiều token."""
+    launch_error = None
+    try:
+        from camoufox.sync_api import Camoufox
+    except Exception as exc:  # pragma: no cover
+        launch_error = RuntimeError(
+            "Chưa cài camoufox/playwright. Chạy: pip install 'camoufox[geoip]' playwright browserforge "
+            "và python3 -m camoufox fetch. Lỗi: %s" % exc
+        )
+        Camoufox = None
+
+    cm = browser = page = None
+    current_url = ""
+
+    def close_browser():
+        nonlocal cm, browser, page, current_url
+        try:
+            if cm is not None:
+                cm.__exit__(None, None, None)
+        except Exception:
+            pass
+        cm = browser = page = None
+        current_url = ""
+
+    def launch():
+        nonlocal cm, browser, page, current_url
+        headless = os.environ.get("FL_CAMOUFOX_HEADLESS", "").strip().lower() in ("1", "true", "yes", "on")
+        cm = Camoufox(headless=headless, os=["linux"], humanize=True)
+        browser = cm.__enter__()
+        page = browser.new_page()
+        current_url = ""
+        _camo_log("mở Camoufox (worker thread)")
+
+    while True:
+        try:
+            job = q.get(timeout=max(10.0, _CAMO_IDLE_TIMEOUT))
+        except Exception:
+            # idle -> đóng browser để trả RAM
+            if browser is not None:
+                _camo_log("idle %.0fs — đóng browser" % _CAMO_IDLE_TIMEOUT)
+                close_browser()
+            continue
+        if job is None:
+            close_browser()
+            return
+        sitekey, action, page_url, timeout, fut = job
+        try:
+            if launch_error is not None:
+                raise launch_error
+            if browser is None or page is None:
+                launch()
+            token = _camo_solve_on_page(browser, page, current_url, sitekey, action, page_url, timeout)
+            # cập nhật current_url nếu đã navigate
+            try:
+                current_url = page.url or page_url
+            except Exception:
+                current_url = page_url
+            if not fut.done():
+                fut.set_result((token, None))
+        except Exception as exc:
+            close_browser()
+            if not fut.done():
+                fut.set_result((None, exc))
+
+
+def _camo_solve_on_page(browser, page, current_url, sitekey, action, page_url, timeout):
+    deadline = time.time() + max(25.0, float(timeout or 120.0))
+    # Chỉ navigate khi sang trang/origin khác — giữ page ấm cho token sau
+    if not current_url or current_url.split("#")[0] != page_url.split("#")[0]:
+        try:
+            page.goto(page_url, wait_until="domcontentloaded", timeout=60000)
+        except Exception as exc:
+            _camo_log("goto lỗi: %s — vẫn thử tiếp" % exc)
+        page.wait_for_timeout(1200)
+    # Dọn widget/container cũ rồi tạo mới (DOM dùng chung với isolated world)
+    page.evaluate("""() => {
+        try {
+            const b = document.getElementById('fl-ts-box'); if (b) b.remove();
+            const s = document.getElementById('fl-ts-state'); if (s) s.remove();
+        } catch (e) {}
+    }""")
+    page.evaluate("""() => {
+        const d = document.createElement('div');
+        d.id = 'fl-ts-box';
+        d.style.cssText = 'position:fixed;left:20px;top:20px;z-index:2147483647;background:#fff;padding:8px;width:340px;height:140px;box-shadow:0 2px 10px rgba(0,0,0,.2);';
+        (document.body || document.documentElement).appendChild(d);
+        const s = document.createElement('div');
+        s.id = 'fl-ts-state';
+        s.style.cssText = 'position:fixed;left:20px;top:200px;z-index:2147483647;background:#ffe;font:12px monospace;padding:2px;max-width:400px;';
+        (document.body || document.documentElement).appendChild(s);
+    }""")
+    code = _CAMO_PAGE_SCRIPT.replace("__SITEKEY__", json.dumps(sitekey)).replace("__ACTION__", json.dumps(action or "api"))
+    page.evaluate(
+        "(code) => { const s = document.createElement('script'); s.textContent = code; document.documentElement.appendChild(s); }",
+        code,
+    )
+    click_idx = 0
+    click_count = 0
+    last_click = 0.0
+    start = time.time()
+    state = {"status": "init"}
+    last_state = ""
+    while time.time() < deadline:
+        page.wait_for_timeout(350)
+        try:
+            raw = page.evaluate("() => { const e = document.getElementById('fl-ts-state'); return e ? e.textContent : ''; }")
+        except Exception:
+            raw = ""
+        try:
+            state = json.loads(raw or "{}")
+        except Exception:
+            state = {"status": "raw", "raw": raw}
+        st = state.get("status")
+        if st != last_state:
+            _camo_log("state=%s" % json.dumps(state)[:160])
+            last_state = st
+        if st == "token" and state.get("token"):
+            return str(state["token"])
+        if st == "error":
+            raise RuntimeError("Turnstile error: %s" % state.get("error"))
+        now = time.time()
+        if st in ("rendering", "pending", "raw") and now - start > 8.0 and now - last_click > 1.8:
+            try:
+                rect = page.evaluate("""() => {
+                    const b = document.getElementById('fl-ts-box');
+                    if (!b) return null;
+                    const r = b.getBoundingClientRect();
+                    return {x: r.x, y: r.y, w: r.width, h: r.height};
+                }""")
+            except Exception:
+                rect = None
+            if rect:
+                dx, dy = _CAMO_CLICK_POINTS[click_idx % len(_CAMO_CLICK_POINTS)]
+                click_idx += 1
+                click_count += 1
+                xx = float(rect.get("x", 20)) + dx
+                yy = float(rect.get("y", 20)) + dy
+                try:
+                    page.mouse.move(xx, yy)
+                    page.mouse.click(xx, yy)
+                    _camo_log("click #%d (%.0f,%.0f) state=%s" % (click_count, xx, yy, st))
+                except Exception:
+                    pass
+                last_click = time.time()
+    raise RuntimeError("Turnstile timeout (state=%s)" % json.dumps(state)[:200])
+
+
+def _camo_ensure_worker():
+    global _CAMO_QUEUE, _CAMO_THREAD
+    with _CAMO_WORKER_GUARD:
+        if _CAMO_QUEUE is None or _CAMO_THREAD is None or not _CAMO_THREAD.is_alive():
+            _CAMO_QUEUE = queue.Queue()
+            _CAMO_THREAD = threading.Thread(target=_camo_worker_loop, args=(_CAMO_QUEUE,), daemon=True)
+            _CAMO_THREAD.start()
+        return _CAMO_QUEUE
+
+
+def _camoufox_solve_token(sitekey: str, action: str = "api", host: str = "",
+                page_url: str = "", timeout: float = 0.0) -> str:
+    """Lấy 1 token Turnstile bằng Camoufox (browser ấm, tái sử dụng). Raise RuntimeError nếu lỗi."""
+    sitekey = (sitekey or "").strip()
+    if not sitekey:
+        raise RuntimeError("Thiếu sitekey")
+    page = (page_url or "").strip()
+    if not page:
+        h = (host or "").strip()
+        if not h:
+            raise RuntimeError("Cần host hoặc page_url")
+        page = "https://%s/" % h
+    try:
+        total = float(timeout or os.environ.get("FL_TURNSTILE_TIMEOUT", "") or 120)
+    except ValueError:
+        total = 120.0
+    q = _camo_ensure_worker()
+    last_err = None
+    with _CAMO_LOCK:
+        for attempt in range(_CAMO_MAX_ATTEMPTS):
+            fut = Future()
+            q.put((sitekey, action or "api", page, total, fut))
+            try:
+                tok, err = fut.result(timeout=total + 180)
+            except Exception as exc:
+                tok, err = None, exc
+            if tok:
+                return str(tok)
+            last_err = err
+            _camo_log("attempt %d lỗi: %s" % (attempt + 1, err))
+            if attempt + 1 < _CAMO_MAX_ATTEMPTS:
+                time.sleep(1.0)
+    raise RuntimeError(str(last_err))
+
+
+def _fl_dir() -> str:
+    return os.environ.get("FL_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "fl")
+
+
+def _camoufox_available() -> bool:
+    """Đã nhúng code local captcha; chỉ cần package camoufox được cài."""
+    try:
+        import importlib.util
+        return importlib.util.find_spec("camoufox") is not None
+    except Exception:
+        return False
+
+
+class TurnstileSolver:
+    """Chọn backend giải Turnstile: CapMonster Cloud (có key) hoặc EzSolver local (Chrome thật)."""
+
+    def __init__(
+        self,
+        mode: str = "auto",
+        capmonster_key: str = "",
+        ezsolver_url: str = "",
+        timeout: float = 60.0,
+        headless: bool = False,
+        hidden: bool = True,
+        workers: int = 0,
+    ):
+        self.timeout = float(timeout)
+        self.headless = bool(headless)
+        self.hidden = bool(hidden)
+        w = int(workers or 0)
+        self.workers = w if w > 0 else _auto_turnstile_workers()
+        self.capmonster_key = (capmonster_key or "").strip()
+        self.ezsolver_url = (ezsolver_url or "").strip().rstrip("/")
+        self._local: _LocalEzTurnstile | None = None
+        self.requested_mode = (mode or "auto").strip().lower()
+        self.backend = self._pick_backend(self.requested_mode)
+
+    def _pick_backend(self, mode: str) -> str:
+        if mode == "off":
+            return "off"
+        if mode == "capmonster":
+            if not self.capmonster_key:
+                raise RuntimeError("--turnstile capmonster cần CAPMONSTER_API_KEY (hoặc --capmonster-key)")
+            return "capmonster"
+        if mode == "camoufox":
+            return "camoufox"
+        if mode == "ez":
+            return "ez-local"
+        if mode == "ez-service":
+            if not self.ezsolver_url:
+                raise RuntimeError("--turnstile ez-service cần --ezsolver-url hoặc biến EZSOLVER_URL")
+            return "ez-service"
+        # auto: ưu tiên key CapMonster nếu có, rồi EzSolver service đang chạy, còn lại là Chrome local
+        if self.capmonster_key:
+            return "capmonster"
+        if self.ezsolver_url and self._ez_service_alive():
+            return "ez-service"
+        # Camoufox local (nhúng trong file) thắng Chrome trên VPS này: Chrome bị Turnstile 600010.
+        if _camoufox_available():
+            return "camoufox"
+        return "ez-local"
+
+    def _ez_service_alive(self) -> bool:
+        try:
+            return requests.get(self.ezsolver_url + "/health", timeout=1.5).ok
+        except Exception:
+            return False
+
+    @property
+    def enabled(self) -> bool:
+        return self.backend != "off"
+
+    def describe(self) -> str:
+        if self.backend == "ez-local":
+            return f"EzSolver local (Chrome/nodriver, {self.workers} cửa sổ ẩn)"
+        if self.backend == "camoufox":
+            return "Camoufox local (nhúng trong tik.py — Firefox anti-detect, browser ấm)"
+        return {
+            "off": "tắt",
+            "capmonster": "CapMonster Cloud",
+            "ez-service": f"EzSolver service ({self.ezsolver_url})",
+        }.get(self.backend, self.backend)
+
+    def solve(self, sitekey: str, siteurl: str, action: str = TURNSTILE_ACTION, proxy: str | None = None) -> str:
+        if not self.enabled:
+            raise RuntimeError("Turnstile solver đang tắt (--turnstile off)")
+        if not _is_turnstile_sitekey(sitekey):
+            raise RuntimeError(f"sitekey Turnstile không hợp lệ: {sitekey!r}")
+        if self.backend == "camoufox":
+            return self._solve_camoufox(sitekey, siteurl, action)
+        if self.backend == "capmonster":
+            return self._solve_capmonster(sitekey, siteurl, action, proxy)
+        if self.backend == "ez-service":
+            try:
+                return self._solve_ez_service(sitekey, siteurl)
+            except Exception:
+                if self.requested_mode != "auto":
+                    raise
+                # Service lỗi/chết giữa chừng: tự chuyển sang Chrome local để không gãy luồng
+                self.backend = "ez-local"
+        if self._local is None:
+            self._local = _LocalEzTurnstile(
+                timeout=self.timeout, headless=self.headless, hidden=self.hidden, workers=self.workers
+            )
+        return self._local.solve(sitekey, siteurl, action, self.timeout)
+
+    def fetch_token(self, siteurl: str, timeout: float | None = None) -> dict | None:
+        if not self.enabled or self.backend in ("capmonster", "camoufox"):
+            return None
+        if self.backend == "ez-service" and self.requested_mode != "auto":
+            return None
+        if self._local is None:
+            self._local = _LocalEzTurnstile(
+                timeout=self.timeout, headless=self.headless, hidden=self.hidden, workers=self.workers
+            )
+        return self._local.fetch_api_token(siteurl, float(timeout or min(self.timeout, 20.0)))
+
+    def fetch_api(
+        self,
+        siteurl: str,
+        path: str,
+        payload: dict | None = None,
+        method: str = "POST",
+        headers: dict | None = None,
+        referrer: str = "",
+        timeout: float | None = None,
+    ) -> dict | None:
+        if not self.enabled or self.backend in ("capmonster", "camoufox"):
+            return None
+        if self.backend == "ez-service" and self.requested_mode != "auto":
+            return None
+        if self._local is None:
+            self._local = _LocalEzTurnstile(
+                timeout=self.timeout, headless=self.headless, hidden=self.hidden, workers=self.workers
+            )
+        return self._local.fetch_api(
+            siteurl,
+            path,
+            payload=payload,
+            method=method,
+            headers=headers,
+            referrer=referrer,
+            timeout=float(timeout or min(self.timeout, 20.0)),
+        )
+
+    def _solve_camoufox(self, sitekey: str, siteurl: str, action: str = TURNSTILE_ACTION) -> str:
+        # Code local captcha (Camoufox) đã nhúng thẳng trong file này.
+        host = urlparse(siteurl).netloc
+        return _camoufox_solve_token(
+            sitekey, action or TURNSTILE_ACTION, host=host, page_url=siteurl, timeout=self.timeout
+        )
+
+    def _solve_ez_service(self, sitekey: str, siteurl: str) -> str:
+        if not self.ezsolver_url:
+            raise RuntimeError("Chưa cấu hình EZSOLVER_URL (mặc định http://127.0.0.1:8191)")
+        try:
+            r = requests.post(
+                self.ezsolver_url + "/solve",
+                json={"sitekey": sitekey, "siteurl": siteurl, "timeout": int(self.timeout)},
+                timeout=self.timeout + 25,
+            )
+        except requests.RequestException as e:
+            raise RuntimeError(f"EzSolver service không phản hồi: {e}") from e
+        try:
+            data = r.json()
+        except ValueError:
+            data = {}
+        if not r.ok or not isinstance(data, dict) or data.get("error") or not data.get("token"):
+            raise RuntimeError(f"EzSolver service lỗi: {(data or {}).get('error') or r.status_code}")
+        return str(data["token"])
+
+    def _solve_capmonster(self, sitekey: str, siteurl: str, action: str, proxy: str | None) -> str:
+        try:
+            from capmonstercloudclient import CapMonsterClient, ClientOptions
+            from capmonstercloudclient.requests import TurnstileRequest
+        except ImportError as e:
+            raise RuntimeError("Chưa cài capmonstercloudclient: pip install capmonstercloudclient") from e
+        kwargs: dict = {"websiteURL": siteurl, "websiteKey": sitekey}
+        if action:
+            kwargs["pageAction"] = action
+        if proxy:
+            try:
+                from urllib.parse import urlparse
+                from capmonstercloudclient.requests.proxy_info import ProxyInfo
+
+                u = urlparse(proxy)
+                kwargs["proxy"] = ProxyInfo(
+                    proxyType=(u.scheme or "http"),
+                    proxyAddress=u.hostname or "",
+                    proxyPort=int(u.port or 80),
+                    proxyLogin=u.username or "",
+                    proxyPassword=u.password or "",
+                )
+            except Exception as e:
+                raise RuntimeError(f"Proxy cho CapMonster không hợp lệ: {e}") from e
+        try:
+            req = TurnstileRequest(**kwargs)
+            client = CapMonsterClient(
+                options=ClientOptions(api_key=self.capmonster_key, client_timeout=max(30.0, self.timeout))
+            )
+            res = asyncio.run(client.solve_captcha(req))
+            token = str((res or {}).get("token") or (res or {}).get("gRecaptchaResponse") or "")
+        except Exception as e:
+            raise RuntimeError(f"CapMonster không giải được Turnstile: {e}") from e
+        if not token:
+            raise RuntimeError("CapMonster trả về token rỗng")
+        return token
+
+    def close(self):
+        if self._local is not None:
+            try:
+                self._local.close()
+            except Exception:
+                pass
+            self._local = None
+
+
+def _load_token_cache() -> dict:
+    try:
+        with open(TOKEN_CACHE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_token_cache_entry(key: str, entry: dict | None) -> None:
+    """Lưu token + cooldown /api/token ra đĩa để lần chạy sau không đốt lại rate limit."""
+    with TOKEN_CACHE_LOCK:
+        data = _load_token_cache()
+        if entry is None:
+            data.pop(key, None)
+        else:
+            data[key] = entry
+        try:
+            tmp = f"{TOKEN_CACHE_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, TOKEN_CACHE_FILE)
+        except Exception:
+            pass
+
+
 class Endpoint:
     """Một phiên làm việc độc lập (có thể gắn proxy, cookie và token riêng)."""
 
@@ -536,12 +2056,15 @@ class Endpoint:
         cookie: str = "",
         proxy: str | None = None,
         pool: int = 64,
-        timeout: int = 25,
+        timeout: int = 14,
         default_referer: str = "/free-tiktok-followers",
+        hc_solver: "TurnstileSolver | None" = None,
     ):
         self.base, self.timeout = base.rstrip("/"), timeout
         self.proxy = proxy
+        self.hc_solver = hc_solver
         self.s = requests.Session()
+        self.s.trust_env = False
         self.s.headers.update(HEADERS)
         self.s.headers.update(origin=self.base, referer=self.base + default_referer)
         if cookie.strip():
@@ -553,41 +2076,347 @@ class Endpoint:
         self.s.mount("http://", ad)
         self._tok = (token or "").strip() or None
         self._deadline = 0.0
+        self._tok_cool_until = 0.0
+        self._tok_cool_reason = ""
         self._lock = threading.Lock()
         self.cool_until = 0.0
         self.err_streak = 0
-        self.provider = ""
-        self.acct_name = ""
-        self.acct_cap = 0
+        self.hc_sitekey = ""
+        self.hc_page = self.base + default_referer
+        self._tok_fail_level = 0
+        self._auth_cookies: dict[str, str] = {}
+        self._tok_cache_key = f"{self.base}|{self.proxy or ''}"
+        self._load_cached_token()
 
-    def capped(self) -> bool:
-        """Tài khoản đã chạm hạn mức ngày (acct_cap) chưa."""
-        if not self.acct_name or not self.acct_cap or self.acct_cap <= 0:
+    def _persist_tok_cache(self, clear_token: bool = False) -> None:
+        entry = {
+            "token": "" if clear_token else (self._tok or ""),
+            "expires_at": 0.0 if clear_token else float(self._deadline or 0.0),
+            "sitekey": self.hc_sitekey,
+            "cookies": dict(self._auth_cookies),
+            "cool_until": float(self._tok_cool_until or 0.0),
+            "cool_reason": self._tok_cool_reason or "",
+            "fail_level": int(self._tok_fail_level or 0),
+            "saved_at": time.time(),
+        }
+        _save_token_cache_entry(self._tok_cache_key, entry)
+
+    def _load_cached_token(self) -> None:
+        data = _load_token_cache()
+        d = data.get(self._tok_cache_key)
+        if not isinstance(d, dict):
+            return
+        now = time.time()
+        try:
+            self._tok_fail_level = int(d.get("fail_level") or 0)
+        except Exception:
+            self._tok_fail_level = 0
+        try:
+            cool_until = float(d.get("cool_until") or 0.0)
+        except Exception:
+            cool_until = 0.0
+        if cool_until > now:
+            self._tok_cool_until = cool_until
+            self._tok_cool_reason = str(d.get("cool_reason") or "Chờ gỡ hạn chế token")
+        tok = str(d.get("token") or "").strip()
+        try:
+            exp = float(d.get("expires_at") or 0.0)
+        except Exception:
+            exp = 0.0
+        if tok and exp > now + 20.0:
+            self._tok = tok
+            self._deadline = exp
+            sk = str(d.get("sitekey") or "")
+            if _is_turnstile_sitekey(sk):
+                self.hc_sitekey = sk
+            cks = d.get("cookies")
+            if isinstance(cks, dict) and cks:
+                self._auth_cookies = {str(k): str(v) for k, v in cks.items() if k and v}
+                self._apply_browser_cookies(self._auth_cookies)
+
+    def _note_human_check(self, headers) -> str:
+        v = str(headers.get("x-human-check") or "").strip()
+        if _is_turnstile_sitekey(v):
+            self.hc_sitekey = v
+            return v
+        return ""
+
+    @staticmethod
+    def _looks_like_cf_block(r) -> bool:
+        if r.status_code != 403:
             return False
-        usage_roll()
-        with USAGE_LOCK:
-            used = int(USAGE["accounts"].get(self.acct_name, 0))
-        return used >= self.acct_cap
+        ctype = str(r.headers.get("content-type") or "").lower()
+        if "json" in ctype:
+            return False
+        low = (r.text or "").lower()
+        return bool(
+            "cloudflare" in str(r.headers.get("server") or "").lower()
+            or r.headers.get("cf-mitigated")
+            or "<html" in low
+            or "just a moment" in low
+            or "you have been blocked" in low
+            or "cf-chl" in low
+        )
+
+    @staticmethod
+    def _retry_after(r, default: float = 5.0) -> float:
+        try:
+            v = float(str(r.headers.get("retry-after") or "").strip())
+            if v > 0:
+                return min(v, 120.0)
+        except Exception:
+            pass
+        return default
+
+    def _apply_browser_cookies(self, cookies: dict) -> None:
+        host = (urlparse(self.base).hostname or "").lower()
+        if not host:
+            return
+        for name, value in (cookies or {}).items():
+            if not name or not value:
+                continue
+            self._auth_cookies[str(name)] = str(value)
+            for c in list(self.s.cookies):
+                if c.name == name and (c.domain or "").lstrip(".").lower() == host:
+                    try:
+                        self.s.cookies.clear(c.domain, c.path, c.name)
+                    except KeyError:
+                        pass
+            self.s.cookies.set(name, str(value), domain=host, path="/api")
+
+    def _token_via_browser(self) -> tuple[str, str, float]:
+        solver = self.hc_solver
+        if self.proxy or solver is None or not solver.enabled:
+            return "", "", 0.0
+        fn = getattr(solver, "fetch_token", None)
+        if fn is None:
+            return "", "", 0.0
+        try:
+            info = fn(self.hc_page, timeout=min(self.timeout, 20.0))
+        except Exception as e:
+            return "", f"Chrome: {e}", 0.0
+        if not isinstance(info, dict) or not info:
+            return "", "", 0.0
+        status = int(info.get("status") or 0)
+        if status == 0 and info.get("error"):
+            return "", f"Chrome fetch: {info.get('error')}", 0.0
+        ct = str(info.get("content_type") or "").lower()
+        server = str(info.get("server") or "").lower()
+        body = str(info.get("body") or "")
+        low = body.lower()
+        self._note_human_check(
+            {
+                "x-human-check": str(info.get("x_human_check") or ""),
+                "content-type": ct,
+                "server": server,
+                "retry-after": str(info.get("retry_after") or ""),
+            }
+        )
+        if status == 429:
+            ra = 0.0
+            try:
+                ra = min(120.0, float(info.get("retry_after") or 0))
+            except Exception:
+                ra = 0.0
+            return "", "HTTP 429 rate limit", ra
+        if status == 403:
+            if "json" not in ct and (
+                "cloudflare" in server
+                or "<html" in low
+                or "just a moment" in low
+                or "you have been blocked" in low
+                or "cf-chl" in low
+            ):
+                raise RuntimeError(
+                    "Cloudflare WAF chặn /api/token (403 HTML) — IP/IPv6 đang bị chặn; "
+                    "dùng IPv4 (mặc định) hoặc proxy sạch."
+                )
+            return "", f"/api/token bị từ chối (403 {body[:120]})".strip(), 0.0
+        if status != 200:
+            return "", f"/api/token HTTP {status} {body[:120]}".strip(), 0.0
+        try:
+            d = json.loads(body or "{}")
+        except ValueError:
+            d = {}
+        tok = str(d.get("token") or d.get("x_request_token") or d.get("request_token") or "").strip()
+        if not tok:
+            return "", "Server trả JSON nhưng không có token (Chrome)", 0.0
+        self._apply_browser_cookies(info.get("cookies") or {})
+        self._tok = tok
+        self._deadline = time.time() + max(30.0, float(d.get("expires_in") or 1800) - 60)
+        self._tok_cool_until = 0.0
+        self._tok_cool_reason = ""
+        self._tok_fail_level = 0
+        self._persist_tok_cache()
+        return tok, "", 0.0
 
     def token(self, bad: str | None = None) -> str:
         with self._lock:
             if self._tok and bad != self._tok and (not self._deadline or time.time() < self._deadline):
                 return self._tok
-            for i in range(4):
+            if bad == self._tok:
+                self._tok = None
+                self._deadline = 0.0
+                self._persist_tok_cache(clear_token=True)
+            now = time.time()
+            if self._tok_cool_until > now:
+                rem = max(1, int(self._tok_cool_until - now))
+                raise RuntimeError(f"{self._tok_cool_reason or 'Chờ gỡ hạn chế token'} ({rem}s)")
+            last_err = ""
+            last_ra = 0.0
+            waf = False
+            need_requests = True
+            # /api/token: Chrome thật thử đúng 1 lần; 429 là dừng ngay, không bắn thêm request trong cùng chu kỳ
+            if self.hc_solver is not None and self.hc_solver.enabled and not self.proxy:
                 try:
-                    r = self.s.get(f"{self.base}/api/token", params={"scope": "tools"}, timeout=self.timeout)
-                    r.raise_for_status()
-                    d = r.json()
-                    self._tok = str(d.get("token") or d.get("x_request_token") or d["request_token"])
+                    tok, berr, ra = self._token_via_browser()
+                except RuntimeError as e:
+                    waf = True
+                    last_err = str(e)
+                    need_requests = False
+                else:
+                    if tok:
+                        return tok
+                    if STOP.is_set():
+                        raise RuntimeError("Đã dừng")
+                    if berr:
+                        last_err = berr
+                        if ra > last_ra:
+                            last_ra = ra
+                        low_b = berr.lower()
+                        if "429" in berr:
+                            need_requests = False
+                        elif "403" in berr or "waf" in low_b or "chặn /api/token" in low_b:
+                            waf = True
+                            need_requests = False
+                        elif not (low_b.startswith("chrome") or "chưa mở được" in low_b or "bad eval" in low_b):
+                            need_requests = False
+            if need_requests and not STOP.is_set():
+                net_tries = 0
+                while True:
+                    try:
+                        r = self.s.get(
+                            f"{self.base}/api/token",
+                            params={"scope": "tools"},
+                            headers={"accept": "application/json, text/plain, */*", "cache-control": "no-cache"},
+                            timeout=(5.0, min(self.timeout, 10.0)),
+                        )
+                    except requests.RequestException as e:
+                        last_err = str(e)
+                        net_tries += 1
+                        if self.proxy or net_tries >= 2:
+                            break
+                        STOP.wait(0.6 * net_tries)
+                        continue
+                    if r.status_code == 429:
+                        last_err = "HTTP 429 rate limit"
+                        last_ra = max(last_ra, self._retry_after(r, 0.0))
+                        break
+                    if r.status_code == 403:
+                        self._note_human_check(r.headers)
+                        waf = True
+                        if self._looks_like_cf_block(r):
+                            last_err = "Cloudflare WAF chặn /api/token (403 HTML)"
+                        else:
+                            try:
+                                data = r.json()
+                                code = str(data.get("code") or "")
+                                msg = str(data.get("message") or "")
+                            except Exception:
+                                code, msg = "", (r.text or "")[:160]
+                            last_err = f"/api/token bị từ chối (403 {code} {msg})".strip()
+                        break
+                    if r.status_code != 200:
+                        last_err = f"HTTP {r.status_code} {((r.text or '')[:120]).strip()}".strip()
+                        break
+                    self._note_human_check(r.headers)
+                    try:
+                        d = r.json()
+                    except ValueError:
+                        d = {}
+                    tok = str(d.get("token") or d.get("x_request_token") or d.get("request_token") or "").strip()
+                    if not tok:
+                        last_err = "Server trả JSON nhưng không có token"
+                        break
+                    self._tok = tok
                     self._deadline = time.time() + max(30.0, float(d.get("expires_in") or 1800) - 60)
+                    self._tok_cool_until = 0.0
+                    self._tok_cool_reason = ""
+                    self._tok_fail_level = 0
+                    self._persist_tok_cache()
                     return self._tok
-                except (requests.RequestException, KeyError, ValueError) as e:
-                    if i == 3:
-                        raise RuntimeError(
-                            f"Không lấy được token ({e}). Nếu cần, truyền --token hoặc đặt TIK_TOKEN / TIK_COOKIE."
-                        ) from e
-                    STOP.wait(2 + i * 3)
-        raise RuntimeError("Không lấy được token")
+            now = time.time()
+            low_err = last_err.lower()
+            if waf or "403" in low_err or "waf" in low_err:
+                self._tok_fail_level = min(int(self._tok_fail_level or 0) + 1, 6)
+                base_cool = 300.0 if ("403 html" in low_err or "waf" in low_err or "chặn /api/token" in low_err) else 120.0
+                cool = min(1800.0, base_cool * (2 ** (self._tok_fail_level - 1))) + random.uniform(0, 15)
+                reason = last_err or "Cloudflare chặn /api/token"
+            elif "429" in low_err:
+                self._tok_fail_level = min(int(self._tok_fail_level or 0) + 1, 6)
+                cool = min(1800.0, 120.0 * (2 ** (self._tok_fail_level - 1))) + random.uniform(0, 20)
+                if last_ra:
+                    cool = max(cool, min(float(last_ra), 1800.0))
+                reason = "HTTP 429 rate limit"
+            else:
+                cool = 45.0
+                reason = last_err or "Không lấy được token"
+            self._tok_cool_until = now + cool
+            self._tok_cool_reason = reason
+            self._persist_tok_cache(clear_token=True)
+            raise RuntimeError(
+                f"Không lấy được token ({last_err}). Kiểm tra mạng/IPv4/proxy hoặc truyền --token / TIK_TOKEN."
+            )
+
+    def human_check(self, page_url: str | None = None) -> str:
+        """Giải 1 Turnstile token mới cho scope tools (token dùng 1 lần)."""
+        if STOP.is_set():
+            raise RuntimeError("Đã dừng")
+        if not self.hc_solver or not self.hc_solver.enabled:
+            return ""
+        if not _is_turnstile_sitekey(self.hc_sitekey):
+            return ""
+        page = page_url or self.hc_page
+        attempts = 1 if self.hc_solver.backend == "capmonster" else 2
+        last_err: Exception | None = None
+        for i in range(attempts):
+            try:
+                return self.hc_solver.solve(self.hc_sitekey, page, TURNSTILE_ACTION, proxy=self.proxy)
+            except Exception as e:
+                last_err = e
+                if STOP.is_set() or i + 1 >= attempts:
+                    break
+                STOP.wait(1.0)
+        raise RuntimeError(
+            f"Không giải được Turnstile human_check ({self.hc_solver.describe()}): {last_err}"
+        )
+
+    def _browser_post(
+        self, path: str, payload: dict, headers: dict, page_url: str, timeout: float
+    ) -> _FetchResponse | None:
+        solver = self.hc_solver
+        if self.proxy or solver is None or not solver.enabled:
+            return None
+        fn = getattr(solver, "fetch_api", None)
+        if fn is None:
+            return None
+        try:
+            info = fn(
+                self.hc_page,
+                path,
+                payload=payload,
+                method="POST",
+                headers=headers,
+                referrer=page_url,
+                timeout=timeout,
+            )
+        except Exception:
+            return None
+        if not isinstance(info, dict) or not info:
+            return None
+        if int(info.get("status") or 0) <= 0:
+            return None
+        return _FetchResponse(info)
 
     def post(
         self,
@@ -598,26 +2427,47 @@ class Endpoint:
         retries: int = 1,
         timeout: float | None = None,
         extra_headers: dict[str, str] | None = None,
+        allow_browser: bool = True,
     ) -> dict:
         req_timeout = self.timeout if timeout is None else timeout
-        for i in range(retries + 1):
+        net_tries = 0
+        token_retried = False
+        hc_retried = False
+        loops = 0
+        while net_tries <= retries and loops < 8:
+            loops += 1
+            if STOP.is_set():
+                raise RuntimeError("Đã dừng")
             tok = self.token()
             hdrs = {"x-request-token": tok}
+            page_url = self.hc_page
             if referer:
-                hdrs["referer"] = self.base + referer
+                ref_path = referer if referer.startswith("/") else "/" + referer
+                page_url = self.base + ref_path
+                hdrs["referer"] = page_url
+            if self.hc_sitekey and self.hc_solver and self.hc_solver.enabled:
+                hc = self.human_check(page_url)
+                if hc:
+                    hdrs["x-human-check"] = hc
             if extra_headers:
                 hdrs.update(extra_headers)
-            try:
-                r = self.s.post(self.base + path, json=payload, headers=hdrs, timeout=req_timeout)
-                if on_request:
-                    on_request()
-                if path == "/api/process" and self.acct_name:
-                    _usage_inc_account(self.acct_name)
-            except requests.RequestException as e:
-                if i == retries:
-                    raise RuntimeError(f"Lỗi mạng: {e}") from e
-                STOP.wait(2 * (i + 1))
-                continue
+            # Cloudflare hiện chặn requests (429) ở cả /api/token lẫn POST API; gửi bằng Chrome thật khi có solver
+            r = self._browser_post(path, payload, hdrs, page_url, req_timeout) if allow_browser else None
+            if r is None:
+                if STOP.is_set():
+                    raise RuntimeError("Đã dừng")
+                try:
+                    r = self.s.post(self.base + path, json=payload, headers=hdrs, timeout=(5.0, req_timeout))
+                except requests.RequestException as e:
+                    if net_tries >= retries:
+                        raise RuntimeError(f"Lỗi mạng: {e}") from e
+                    net_tries += 1
+                    STOP.wait(0.8 * net_tries)
+                    continue
+            if on_request:
+                on_request()
+            if path == "/api/process":
+                _usage_inc_account(getattr(self, "acct_name", "") or "")
             try:
                 body = r.json() if r.text else None
             except ValueError:
@@ -625,8 +2475,23 @@ class Endpoint:
             if r.ok:
                 self.err_streak = 0
                 return body or {}
+            self._note_human_check(r.headers)
+            if self._looks_like_cf_block(r):
+                raise RuntimeError(
+                    f"Cloudflare WAF chặn {path} (403 HTML) — IP/proxy đang bị chặn, thử proxy sạch hoặc IPv4."
+                )
             err = ApiError(r.status_code, body, r.text)
-            if err.token_bad and i < retries:
+            if err.human_check and not hc_retried:
+                hc_retried = True
+                if not self.hc_solver or not self.hc_solver.enabled:
+                    raise RuntimeError(
+                        "API yêu cầu Turnstile human_check nhưng solver đang tắt — bật --turnstile auto/ez/capmonster."
+                    )
+                if not _is_turnstile_sitekey(self.hc_sitekey):
+                    raise RuntimeError("API yêu cầu human_check nhưng thiếu sitekey trong header X-Human-Check.")
+                continue
+            if err.token_bad and not token_retried:
+                token_retried = True
                 self.token(bad=tok)
                 continue
             # Không tự retry ngay khi 5xx/503 để tránh nhân đôi request khi server đang quá tải
@@ -646,12 +2511,14 @@ class Tik:
         cookie="",
         proxies: list[str] | None = None,
         pool=64,
-        timeout=25,
+        timeout=14,
         provider: str = "tikfollowers",
         landings: dict[str, str] | None = None,
+        hc_solver: TurnstileSolver | None = None,
     ):
         self.base, self.timeout = base.rstrip("/"), timeout
         self.provider = provider
+        self.hc_solver = hc_solver
         self.provider_name = PROVIDERS.get(provider, {}).get("name", provider)
         self.landings = dict(landings or PROVIDERS.get(provider, {}).get("landings") or LANDINGS)
         proxy_list = proxies or []
@@ -666,6 +2533,7 @@ class Tik:
                     pool=per_pool,
                     timeout=timeout,
                     default_referer=self.landings["follow"],
+                    hc_solver=hc_solver,
                 )
                 for p in proxy_list
             ]
@@ -679,10 +2547,12 @@ class Tik:
                     pool=pool,
                     timeout=timeout,
                     default_referer=self.landings["follow"],
+                    hc_solver=hc_solver,
                 )
             ]
 
         self.web = requests.Session()
+        self.web.trust_env = False
         self.web.headers.update(
             {
                 "user-agent": HEADERS["user-agent"],
@@ -704,35 +2574,37 @@ class Tik:
     def has_proxies(self) -> bool:
         return len(self.endpoints) > 1 or bool(self.endpoints[0].proxy)
 
+    @property
+    def multi_proxy(self) -> bool:
+        return len(self.endpoints) > 1
+
     def _inc_req(self) -> None:
         with self._req_lock:
             self.requests_made += 1
 
     def _pick_endpoint(self) -> Endpoint:
-        eps = self.endpoints
-        if len(eps) > 1:
-            avail = [ep for ep in eps if not ep.capped()]
-            if avail:
-                eps = avail
-        if len(eps) == 1:
-            return eps[0]
+        if len(self.endpoints) == 1:
+            return self.endpoints[0]
         now = time.time()
         with self._ep_lock:
-            for step in range(len(eps)):
-                ep = eps[(self._ep_idx + step) % len(eps)]
+            for step in range(len(self.endpoints)):
+                ep = self.endpoints[(self._ep_idx + step) % len(self.endpoints)]
                 if ep.cool_until <= now:
-                    self._ep_idx = (self._ep_idx + step + 1) % len(eps)
+                    self._ep_idx = (self._ep_idx + step + 1) % len(self.endpoints)
                     return ep
-            # Nếu mọi endpoint đều đang backoff, chọn endpoint sắp hồi sớm nhất
-            ep = min(eps, key=lambda x: x.cool_until)
-            self._ep_idx = (self._ep_idx + 1) % len(eps)
+            # Nếu mọi proxy đều đang backoff, chọn proxy sắp hồi sớm nhất
+            ep = min(self.endpoints, key=lambda x: x.cool_until)
+            self._ep_idx = (self._ep_idx + 1) % len(self.endpoints)
             return ep
-
-    def has_capacity(self) -> bool:
-        return any(not ep.capped() for ep in self.endpoints)
 
     def token(self, bad: str | None = None) -> str:
         return self._pick_endpoint().token(bad=bad)
+
+    def token_gate_until(self) -> float:
+        try:
+            return max(float(getattr(ep, "_tok_cool_until", 0.0) or 0.0) for ep in self.endpoints)
+        except Exception:
+            return 0.0
 
     def set_fallback_token(self, tok: str) -> None:
         val = (tok or "").strip() or None
@@ -748,6 +2620,7 @@ class Tik:
         count_req: bool = True,
         timeout: float | None = None,
         extra_headers: dict[str, str] | None = None,
+        allow_browser: bool = True,
     ) -> dict:
         ep = self._pick_endpoint()
         return ep.post(
@@ -758,16 +2631,19 @@ class Tik:
             retries=retries,
             timeout=timeout,
             extra_headers=extra_headers,
+            allow_browser=allow_browser,
         )
 
     def pace_send(self, gap: float) -> None:
         if gap <= 0:
             return
         with self._pace_lock:
-            wait = self._last_send_at + gap - time.time()
-            if wait > 0:
-                STOP.wait(wait)
-            self._last_send_at = time.time()
+            now = time.time()
+            target = max(now, self._last_send_at + gap)
+            wait = target - now
+            self._last_send_at = target
+        if wait > 0:
+            STOP.wait(wait)
 
     def lookup(self, value: str, tool: str = "likes", count_req: bool = False) -> dict:
         v = value.strip()
@@ -781,6 +2657,7 @@ class Tik:
             retries=0,
             count_req=count_req,
             timeout=8.0,
+            allow_browser=False,
         )
 
     def search_account(self, username: str) -> dict | None:
@@ -794,6 +2671,7 @@ class Tik:
             retries=0,
             count_req=False,
             timeout=8.0,
+            allow_browser=False,
         )
         accounts = resp.get("accounts") if isinstance(resp, dict) else None
         if isinstance(accounts, list):
@@ -804,21 +2682,23 @@ class Tik:
 
     def _web_get_text(self, url: str, headers: dict | None = None) -> str:
         proxies = None
-        if self.has_proxies:
+        if self.has_proxies and os.environ.get("TIK_STAT_VIA_PROXY", "").strip().lower() in ("1", "true", "yes", "on"):
             ep = self._pick_endpoint()
             if ep.proxy:
                 proxies = {"http": ep.proxy, "https": ep.proxy}
-        r = self.web.get(url, headers=headers, proxies=proxies, timeout=min(self.timeout, 6))
+        r = self.web.get(url, headers=headers, proxies=proxies, timeout=(3.5, min(self.timeout, 5.5)))
         return r.text if r.ok else ""
 
     def _pace_stat(self) -> None:
         global LAST_STAT_AT
-        gap = 0.05 if self.has_proxies else 0.12
+        gap = 0.05 if self.multi_proxy else 0.12
         with STAT_PACE_LOCK:
-            wait = LAST_STAT_AT + gap - time.time()
-            if wait > 0:
-                STOP.wait(wait)
-            LAST_STAT_AT = time.time()
+            now = time.time()
+            target = max(now, LAST_STAT_AT + gap)
+            wait = target - now
+            LAST_STAT_AT = target
+        if wait > 0:
+            STOP.wait(wait)
 
     def check_followers_detail(self, username: str, ttl: float = 45.0, force: bool = False) -> tuple[int | None, bool]:
         """Trả (follower_count, is_exact). Có singleflight chống check trùng đồng thời và skip nguồn chậm."""
@@ -829,20 +2709,34 @@ class Tik:
         if not force:
             with FL_CACHE_LOCK:
                 cached = FL_CACHE.get(uname)
-                if cached and cached[1] is not None and now - cached[0] < ttl:
+                if cached and now - cached[0] < (ttl if cached[1] is not None else 20.0):
                     return cached[1], cached[2]
+
+        # livecounts trước: số thật, không tốn token; lỗi mới fallback API/TikTok.
+        if os.environ.get("TIK_USE_LIVECOUNTS", "1").strip().lower() not in ("0", "false", "no", "off"):
+            lc = _lc_user_stats(uname)
+            if isinstance(lc, dict) and lc.get("followers") is not None:
+                try:
+                    v = int(lc["followers"])
+                    with FL_CACHE_LOCK:
+                        FL_CACHE[uname] = (time.time(), v, True)
+                    return v, True
+                except Exception:
+                    pass
 
         with _flight_lock(FL_INFLIGHT, uname):
             if not force:
                 now2 = time.time()
                 with FL_CACHE_LOCK:
                     cached = FL_CACHE.get(uname)
-                    if cached and cached[1] is not None and now2 - cached[0] < ttl:
+                    if cached and now2 - cached[0] < (ttl if cached[1] is not None else 20.0):
                         return cached[1], cached[2]
 
             val: int | None = None
             is_exact = False
-            with STAT_SEM:
+            if not _sem_acquire_stop(STAT_SEM):
+                return None, False
+            try:
                 self._pace_stat()
                 # 1) Nguồn chính xác 100%: API /api/search/accounts (ưu tiên web khỏe, bỏ Leofame)
                 for c_src in _ordered_stat_clients(self):
@@ -897,10 +2791,11 @@ class Tik:
                             is_exact = val < 10000
                     except Exception:
                         val = None
+            finally:
+                STAT_SEM.release()
 
-            if val is not None:
-                with FL_CACHE_LOCK:
-                    FL_CACHE[uname] = (time.time(), val, is_exact)
+            with FL_CACHE_LOCK:
+                FL_CACHE[uname] = (time.time(), val, is_exact)
             return val, is_exact
 
     def check_followers(self, username: str, ttl: float = 45.0, force: bool = False) -> int | None:
@@ -924,7 +2819,7 @@ class Tik:
         if not force and cache_key:
             with LIKE_CACHE_LOCK:
                 cached = LIKE_CACHE.get(cache_key)
-                if cached and cached[1] is not None and now - cached[0] < ttl:
+                if cached and now - cached[0] < (ttl if cached[1] is not None else 20.0):
                     m_vid, m_user = VIDEO_META_CACHE.get(base_ck, (vid, ""))
                     return cached[1], m_vid or vid, m_user
 
@@ -937,51 +2832,45 @@ class Tik:
         tool_name = "views" if stat_kind == "view" else "likes"
         flight_key = base_ck or lookup_input.lower()
 
+        # livecounts trước: số like/view thật, không tốn token.
+        if os.environ.get("TIK_USE_LIVECOUNTS", "1").strip().lower() not in ("0", "false", "no", "off"):
+            m_u = re.search(r"/@([^/?#]+)", raw_or_url or "") or re.search(r"/@([^/?#]+)", lookup_input or "")
+            lc_user = m_u.group(1) if m_u else ""
+            if lc_user:
+                lc_v = _lc_video_stats(lc_user, found_vid or video_id(raw_or_url))
+                if isinstance(lc_v, dict):
+                    vv = lc_v.get("views") if stat_kind == "view" else lc_v.get("likes")
+                    if vv is not None:
+                        try:
+                            iv = int(vv)
+                            with LIKE_CACHE_LOCK:
+                                if cache_key:
+                                    LIKE_CACHE[cache_key] = (time.time(), iv)
+                                VIDEO_META_CACHE[base_ck] = (found_vid or str(lc_v.get("aweme_id") or ""), lc_user)
+                            return iv, found_vid or str(lc_v.get("aweme_id") or ""), lc_user
+                        except Exception:
+                            pass
+
         with _flight_lock(VIDEO_INFLIGHT, flight_key):
             if not force and cache_key:
                 now2 = time.time()
                 with LIKE_CACHE_LOCK:
                     cached = LIKE_CACHE.get(cache_key)
-                    if cached and cached[1] is not None and now2 - cached[0] < ttl:
+                    if cached and now2 - cached[0] < (ttl if cached[1] is not None else 20.0):
                         m_vid, m_user = VIDEO_META_CACHE.get(base_ck, (vid, ""))
                         return cached[1], m_vid or vid, m_user
 
-            with STAT_SEM:
+            if not _sem_acquire_stop(STAT_SEM):
+                return None, found_vid, found_user
+            try:
                 self._pace_stat()
-                # 1) Nguồn chính xác nhất: API /api/search (type=videoDetails), ưu tiên web khỏe
-                stat_clients = _ordered_stat_clients(self)
-                for idx_src, c_src in enumerate(stat_clients):
-                    if counts[stat_kind] is not None or STOP.is_set():
-                        break
-                    try:
-                        info = c_src.lookup(lookup_input, tool=tool_name)
-                        STAT_SKIP_UNTIL.pop(c_src.provider, None)
-                        if isinstance(info, dict):
-                            found_vid = str(info.get("aweme_id") or found_vid or "")
-                            found_user = str(
-                                info.get("username") or (info.get("author") or {}).get("unique_id") or found_user or ""
-                            )
-                            raw_likes = _extract_int(info, ("stats.digg_count", "statistics.digg_count", "digg_count"))
-                            raw_views = _extract_int(info, ("stats.play_count", "statistics.play_count", "play_count"))
-                            if raw_likes is not None and counts["like"] is None:
-                                counts["like"] = raw_likes
-                            if raw_views is not None and counts["view"] is None:
-                                counts["view"] = raw_views
-                    except ApiError as e:
-                        if e.status >= 500 or e.cooldown:
-                            STAT_SKIP_UNTIL[c_src.provider] = time.time() + 45.0
-                        if e.not_found and idx_src == 0 and len(stat_clients) == 1:
-                            raise
-                    except Exception:
-                        STAT_SKIP_UNTIL[c_src.provider] = time.time() + 45.0
-
-                # 2) Fallback 1: TikWM public API
+                # 1) Ưu tiên TikWM public API (nhanh ~0.3s, không chiếm slot API / Turnstile của web buff)
                 if counts[stat_kind] is None and not STOP.is_set():
                     try:
                         rw = self.web.get(
                             "https://www.tikwm.com/api/",
                             params={"url": lookup_input},
-                            timeout=min(self.timeout, 6),
+                            timeout=(3.5, min(self.timeout, 5.5)),
                         )
                         if rw.ok:
                             jd = rw.json()
@@ -998,6 +2887,34 @@ class Tik:
                     except Exception:
                         pass
 
+                # 2) Fallback: API /api/search (type=videoDetails), chỉ dùng khi các web khỏe & không vướng human_check
+                if counts[stat_kind] is None and not STOP.is_set():
+                    stat_clients = _ordered_stat_clients(self)
+                    for idx_src, c_src in enumerate(stat_clients):
+                        if counts[stat_kind] is not None or STOP.is_set():
+                            break
+                        try:
+                            info = c_src.lookup(lookup_input, tool=tool_name)
+                            STAT_SKIP_UNTIL.pop(c_src.provider, None)
+                            if isinstance(info, dict):
+                                found_vid = str(info.get("aweme_id") or found_vid or "")
+                                found_user = str(
+                                    info.get("username") or (info.get("author") or {}).get("unique_id") or found_user or ""
+                                )
+                                raw_likes = _extract_int(info, ("stats.digg_count", "statistics.digg_count", "digg_count"))
+                                raw_views = _extract_int(info, ("stats.play_count", "statistics.play_count", "play_count"))
+                                if raw_likes is not None and counts["like"] is None:
+                                    counts["like"] = raw_likes
+                                if raw_views is not None and counts["view"] is None:
+                                    counts["view"] = raw_views
+                        except ApiError as e:
+                            if e.status >= 500 or e.cooldown:
+                                STAT_SKIP_UNTIL[c_src.provider] = time.time() + 45.0
+                            if e.not_found and idx_src == 0 and len(stat_clients) == 1:
+                                raise
+                        except Exception:
+                            STAT_SKIP_UNTIL[c_src.provider] = time.time() + 45.0
+
                 # 3) Fallback 2: TikTok video web page
                 if counts[stat_kind] is None and found_vid and not STOP.is_set():
                     try:
@@ -1011,6 +2928,8 @@ class Tik:
                             counts["view"] = int(m_view.group(1))
                     except Exception:
                         pass
+            finally:
+                STAT_SEM.release()
 
             store_ids = [s for s in dict.fromkeys((found_vid, base_ck)) if s]
             if store_ids:
@@ -1020,7 +2939,7 @@ class Tik:
                         if found_vid or found_user:
                             VIDEO_META_CACHE[sid] = (found_vid or sid, found_user)
                         for sk, sv in counts.items():
-                            if sv is not None:
+                            if sv is not None or sk == stat_kind:
                                 LIKE_CACHE[f"{sk}:{sid}"] = (ts_now, sv)
             return counts[stat_kind], found_vid, found_user
 
@@ -1045,6 +2964,25 @@ class Tik:
     ) -> dict:
         ep = self._pick_endpoint()
 
+        # API mới (2026-12): /api/process nhận thẳng username/aweme_id, không cần a74nk.
+        # Gọi direct = 1 token Turnstile thay vì search + process = 2; lỗi ticket thì fallback cũ.
+        if os.environ.get("TIK_DIRECT_PROCESS", "1").strip().lower() not in ("0", "false", "no", "off") and fallback_fields:
+            proc_payload = {"type": process_type, **fallback_fields}
+            if amount:
+                proc_payload["amount"] = amount
+            try:
+                return ep.post(
+                    "/api/process",
+                    proc_payload,
+                    referer=referer,
+                    on_request=self._inc_req,
+                    retries=1,
+                )
+            except ApiError as e:
+                low_e = f"{e.code or ''} {e.message or ''}".lower()
+                if not (e.status == 400 and ("ticket" in low_e or e.code in ("bad_ticket", "ticket_expired", "missing_ticket"))):
+                    raise
+
         def _fetch_ticket() -> str:
             info = None
             for attempt in range(2):
@@ -1055,7 +2993,7 @@ class Tik:
                         search_payload,
                         referer=referer,
                         retries=0,
-                        timeout=18.0,
+                        timeout=min(14.0, float(self.timeout)),
                     )
                     break
                 except ApiError as e:
@@ -1179,7 +3117,7 @@ def _parse_wait_seconds(msg: str, default_sec: float = 3600.0) -> float:
 class LeofameTik(Tik):
     """Client tăng Follow (+20/20h) & View (+200/20h) TikTok thật qua Leofame (không CAPTCHA)."""
 
-    def __init__(self, proxies: list[str] | None = None, pool: int = 32, timeout: int = 25):
+    def __init__(self, proxies: list[str] | None = None, pool: int = 32, timeout: int = 14):
         super().__init__(
             base="https://leofame.com",
             proxies=proxies,
@@ -1228,12 +3166,6 @@ class LeofameTik(Tik):
 
         for ep_i in order:
             ep = self.endpoints[ep_i]
-            if ep.capped():
-                capped_wake = next_midnight()
-                if last_cooldown_wake is None or capped_wake < last_cooldown_wake:
-                    last_cooldown_wake = capped_wake
-                last_cooldown_msg = "Tài khoản Leofame đã chạm hạn mức hôm nay"
-                continue
             with self._lf_lock:
                 cd_until = self._vid_cd.get((ep_i, lock_key), 0.0)
             if cd_until > now:
@@ -1242,10 +3174,24 @@ class LeofameTik(Tik):
                 continue
 
             page_url = f"{self.base}{path}"
-            r_get = ep.s.get(page_url, timeout=self.timeout)
-            self._inc_req()
-            if not r_get.ok:
-                raise ApiError(r_get.status_code, None, r_get.text[:200])
+            r_get = None
+            for get_try in range(2):
+                t_get = time.monotonic()
+                try:
+                    r_get = ep.s.get(page_url, timeout=(5.0, self.timeout))
+                    self._inc_req()
+                    break
+                except requests.RequestException:
+                    try:
+                        ep.s.close()
+                    except Exception:
+                        pass
+                    if get_try == 0 and (time.monotonic() - t_get) < 6.0 and not STOP.is_set():
+                        STOP.wait(0.4)
+                        continue
+                    raise
+            if r_get is None or not r_get.ok:
+                raise ApiError(r_get.status_code if r_get is not None else 503, None, (r_get.text[:200] if r_get is not None else ""))
             m_tok = re.search(r'name="token"\s+value="([^"]+)"', r_get.text)
             if not m_tok:
                 raise RuntimeError("Không lấy được form token trên Leofame")
@@ -1271,7 +3217,7 @@ class LeofameTik(Tik):
                     "Origin": self.base,
                 },
                 data=form_data,
-                timeout=self.timeout,
+                timeout=(5.0, self.timeout),
             )
             self._inc_req()
             try:
@@ -1284,7 +3230,7 @@ class LeofameTik(Tik):
 
             if body.get("success"):
                 done_now = time.time()
-                _usage_inc_account(getattr(ep, "acct_name", ""))
+                _usage_inc_account(getattr(ep, "acct_name", "") or "")
                 with self._lf_lock:
                     self._vid_cd[(ep_i, lock_key)] = done_now + 20 * 3600
                     avail = [j for j in range(n_eps) if self._vid_cd.get((j, lock_key), 0.0) <= done_now]
@@ -1432,19 +3378,34 @@ def load_state() -> dict:
         return {}
 
 
+_SAVE_IO_LOCK = threading.Lock()
+_LAST_SAVED_JSON = ""
+_ENTRIES_CACHE: dict[str, tuple[tuple[int, int], list[str]]] = {}
+
+
 def save_state(force: bool = False) -> None:
-    global LAST_SAVE_AT
+    global LAST_SAVE_AT, _LAST_SAVED_JSON
     now = time.time()
+    if not force and now - LAST_SAVE_AT < 5.0:
+        return
     with STATE_LOCK:
-        if not force and now - LAST_SAVE_AT < 3.0:
+        if not force and now - LAST_SAVE_AT < 5.0:
             return
         data = {k: {f: t.get(f) for f in SAVE_FIELDS} for k, t in list(TASKS.items())}
+        LAST_SAVE_AT = now
+    try:
+        payload = json.dumps(data, ensure_ascii=False, indent=2)
+    except Exception:
+        return
+    with _SAVE_IO_LOCK:
+        if not force and payload == _LAST_SAVED_JSON:
+            return
         try:
             tmp = f"{STATE_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.write(payload)
             os.replace(tmp, STATE_FILE)
-            LAST_SAVE_AT = now
+            _LAST_SAVED_JSON = payload
         except Exception:
             pass
 
@@ -1455,11 +3416,20 @@ def read_entries(opts) -> list[str]:
         items.extend(x.strip() for x in re.split(r"[,\s]+", opts.user) if x.strip())
     if opts.file and os.path.exists(opts.file):
         try:
-            with open(opts.file, encoding="utf-8-sig") as f:
-                for line in f:
-                    s = line.strip()
-                    if s and not s.startswith("#"):
-                        items.append(s)
+            st = os.stat(opts.file)
+            sig = (int(st.st_mtime_ns), int(st.st_size))
+            cached = _ENTRIES_CACHE.get(opts.file)
+            if cached and cached[0] == sig:
+                items.extend(cached[1])
+            else:
+                file_items: list[str] = []
+                with open(opts.file, encoding="utf-8-sig") as f:
+                    for line in f:
+                        s = line.strip()
+                        if s and not s.startswith("#"):
+                            file_items.append(s)
+                _ENTRIES_CACHE[opts.file] = (sig, file_items)
+                items.extend(file_items)
         except OSError:
             pass
     return list(dict.fromkeys(items))
@@ -1503,13 +3473,15 @@ def new_task(raw: str, opts, saved: dict, provider: str = "tikfollowers", kind_o
     with STATS_LOCK:
         shared = TARGET_STATS.get(tid)
         if shared is None:
+            init_base = int(base_fl) if isinstance(base_fl, int) else None
+            init_aweme = st.get("aweme_id") or (video_id(cleaned_raw) if kind in ("like", "view") else "")
             shared = {
-                "base_fl": int(base_fl) if isinstance(base_fl, int) else None,
+                "base_fl": init_base,
                 "cur_fl": int(cur_fl) if isinstance(cur_fl, int) else None,
                 "exact_stat": exact_stat,
-                "boot_checked": False,
+                "boot_checked": bool(init_base is not None and (kind == "follow" or init_aweme)),
                 "look_tries": 0,
-                "aweme_id": st.get("aweme_id") or (video_id(cleaned_raw) if kind in ("like", "view") else ""),
+                "aweme_id": init_aweme,
                 "username": st.get("username") or uname,
             }
             TARGET_STATS[tid] = shared
@@ -1689,7 +3661,8 @@ def _append_status(
 # ---------- giao diện CMD (Rich) ----------
 def build_dashboard(clients: dict[str, Tik], opts) -> Group:
     now = time.time()
-    tasks = list(TASKS.values())
+    with STATE_LOCK:
+        tasks = list(TASKS.values())
     (
         total_targets,
         active_targets,
@@ -2181,7 +4154,7 @@ def _reset_503_breaker(provider: str, kind: str = "") -> None:
 
 def _trip_503_breaker(cli: Tik, kind: str = "", reason_tag: str = "503") -> float | None:
     """Tăng bộ đếm quá tải riêng theo từng (web, loại dịch vụ) để lỗi Like không làm Follow nghỉ oan."""
-    if cli.has_proxies:
+    if cli.multi_proxy:
         return None
     key = _pause_key(cli.provider, kind)
     with PAUSE_LOCK:
@@ -2204,39 +4177,31 @@ def send_one(cli: Tik, t: dict, opts) -> None:
     kind = t["kind"]
     unit = "follow" if kind == "follow" else ("view" if kind == "view" else "like")
     label = task_label(t)
-    t["phase"] = "sending"
+
+    gate_fn = getattr(cli, "token_gate_until", None)
+    gate_until = gate_fn() if gate_fn else 0.0
+    if gate_until > time.time():
+        t["note"] = f"Chờ {human(gate_until - time.time())}"
+        defer(t, gate_until + 1.0, False, "Chờ lấy token lại")
+        return
+
+    t["phase"] = "wait"
+    t["wait_reason"] = "Xếp hàng gửi"
+    cli.pace_send(opts.pace)
+    if STOP.is_set():
+        return
 
     sem = INFLIGHT_SEM.get(cli.provider) if isinstance(INFLIGHT_SEM, dict) else INFLIGHT_SEM
-    if sem:
-        sem.acquire()
+    if sem and not _sem_acquire_stop(sem):
+        return
+    t["phase"] = "sending"
     try:
-        cli.pace_send(opts.pace)
+        gate_until = gate_fn() if gate_fn else 0.0
+        if gate_until > time.time():
+            t["note"] = f"Chờ {human(gate_until - time.time())}"
+            defer(t, gate_until + 1.0, False, "Chờ lấy token lại")
+            return
         if STOP.is_set():
-            return
-        # --- luật cục bộ: hạn mức ngày (tổng / web / tài khoản) ---
-        gcap = int(getattr(opts, "global_daily_cap", 0) or 0)
-        pcap = int(getattr(opts, "provider_daily_cap", 0) or 0)
-        usage_roll()
-        with USAGE_LOCK:
-            g_used = int(USAGE["global"])
-            p_used = int(USAGE["providers"].get(cli.provider, 0))
-        if gcap and g_used >= gcap:
-            why = f"Đã chạm hạn mức tổng {gcap}/ngày - nghỉ tới {clock(next_midnight())}"
-            t["note"] = "Hết hạn mức tổng"
-            say(why, "warn")
-            defer(t, next_midnight(), False, why)
-            return
-        if pcap and p_used >= pcap:
-            why = f"{cli.provider_name} đã chạm hạn mức {pcap}/ngày - nghỉ tới {clock(next_midnight())}"
-            t["note"] = "Hết hạn mức web"
-            say(why, "warn")
-            defer(t, next_midnight(), True, why)
-            return
-        if not cli.has_capacity():
-            why = f"{cli.provider_name} hết hạn mức tài khoản hôm nay"
-            t["note"] = "Hết hạn mức acc"
-            say(f"{why} - nghỉ tới {clock(next_midnight())}", "warn")
-            defer(t, next_midnight(), False, why)
             return
         _usage_inc_provider(cli.provider)
         _usage_inc_global()
@@ -2317,8 +4282,48 @@ def send_one(cli: Tik, t: dict, opts) -> None:
             t["last_api"] = 0
             t["last_real"] = 0
             msg_low = str(e).lower()
+            is_token_gate = any(
+                k in msg_low
+                for k in (
+                    "không lấy được token",
+                    "chờ gỡ hạn chế token",
+                    "rate limit token",
+                    "429 rate limit",
+                    "403 html",
+                    "chặn /api/token",
+                    "cloudflare waf chặn",
+                )
+            )
             is_net_timeout = any(k in msg_low for k in ("lỗi mạng", "timed out", "timeout", "connection", "reset", "eof"))
-            if is_net_timeout:
+            if is_token_gate:
+                now_t = time.time()
+                gate_fn = getattr(cli, "token_gate_until", None)
+                ep_cool = gate_fn() if gate_fn else 0.0
+                if ep_cool > now_t:
+                    wake = ep_cool + 1.0
+                else:
+                    cool = 300.0 if ("403" in msg_low or "waf" in msg_low) else 120.0
+                    wake = now_t + cool
+                if "429" in msg_low:
+                    pause_reason = "Chờ lấy token lại (429 rate limit)"
+                elif "403" in msg_low or "waf" in msg_low:
+                    pause_reason = "Chờ lấy token lại (Cloudflare chặn)"
+                else:
+                    pause_reason = "Chờ lấy token lại"
+                STAT_SKIP_UNTIL[cli.provider] = max(STAT_SKIP_UNTIL.get(cli.provider, 0.0), wake)
+                with PAUSE_LOCK:
+                    p_st = PROVIDER_PAUSES.setdefault(
+                        cli.provider, {"until": 0.0, "reason": "", "consec_503": 0, "breaker": 0}
+                    )
+                    newly_paused = wake > p_st["until"] + 5.0
+                    if wake > p_st["until"]:
+                        p_st["until"] = wake
+                        p_st["reason"] = pause_reason
+                t["note"] = f"Chờ {human(wake - now_t)}"
+                defer(t, wake, False, "Chờ gỡ hạn chế web")
+                if newly_paused:
+                    say(f"{cli.provider_name}: {e} — tạm nghỉ tới {clock(wake)} rồi thử lại", "warn")
+            elif is_net_timeout:
                 t["err_streak"] += 1
                 backoff = min(420.0, 45.0 * (2 ** min(t["err_streak"] - 1, 3))) + random.uniform(3, 15)
                 t["note"] = f"Timeout (lần {t['err_streak']})"
@@ -2406,7 +4411,7 @@ def refresh_stat(cli: Tik, t: dict, is_final_verify: bool = False) -> None:
     pre = t.get("verify_pre") if is_final_verify else t.get("cur_fl")
     gave = t.get("verify_expected") or t.get("last_api") or 0
     if kind == "follow":
-        latest, is_exact = cli.check_followers_detail(t["username"], ttl=8.0, force=False)
+        latest, is_exact = cli.check_followers_detail(t["username"], ttl=25.0, force=False)
         if latest is not None and apply_stat(t, latest, is_exact):
             cur = t["cur_fl"]
             if isinstance(pre, int) and isinstance(cur, int) and cur > pre:
@@ -2424,7 +4429,7 @@ def refresh_stat(cli: Tik, t: dict, is_final_verify: bool = False) -> None:
         latest_val = None
         try:
             latest_val, aid, uname = cli.check_video_stat(
-                t["raw"], stat=stat_kind, aweme_id=t["aweme_id"], ttl=8.0, force=False
+                t["raw"], stat=stat_kind, aweme_id=t["aweme_id"], ttl=25.0, force=False
             )
             if aid and not t["aweme_id"]:
                 t["aweme_id"] = aid
@@ -2488,14 +4493,14 @@ def worker(cli: Tik, t: dict, opts, barrier: threading.Barrier | None) -> None:
                 resolve(cli, t)
             if barrier:
                 try:
-                    barrier.wait(timeout=20)
+                    barrier.wait(timeout=5)
                 except threading.BrokenBarrierError:
                     pass
                 barrier = None
             if t["dead"] or (t["kind"] in ("like", "view") and not t["aweme_id"]) or t["ready_at"] > time.time():
                 continue
-            if WORKER_SEM:
-                WORKER_SEM.acquire()
+            if WORKER_SEM and not _sem_acquire_stop(WORKER_SEM):
+                break
             try:
                 send_one(cli, t, opts)
             finally:
@@ -2522,7 +4527,13 @@ def run(clients: dict[str, Tik], opts) -> list[dict]:
     global LIVE_MODE, START_TIME, WORKER_SEM, INFLIGHT_SEM
     START_TIME = time.time()
     WORKER_SEM = threading.Semaphore(opts.workers)
-    INFLIGHT_SEM = {p: threading.Semaphore(opts.concurrency) for p in clients}
+    any_has_proxy = any(c.has_proxies for c in clients.values())
+    any_multi_proxy = any(c.multi_proxy for c in clients.values())
+    if any_has_proxy and not any_multi_proxy:
+        per_prov = max(1, min(opts.concurrency, 2))
+        INFLIGHT_SEM = {p: threading.Semaphore(per_prov) for p in clients}
+    else:
+        INFLIGHT_SEM = {p: threading.Semaphore(opts.concurrency) for p in clients}
     saved, threads = load_state(), []
     first = True
     last_scan = 0.0
@@ -2542,11 +4553,12 @@ def run(clients: dict[str, Tik], opts) -> list[dict]:
                         t = new_task(raw, opts, saved, provider=prov, kind_override=kind)
                         if t is None:
                             continue
-                        TASKS[k] = t
+                        with STATE_LOCK:
+                            TASKS[k] = t
                         new.append(t)
                         tag = _KIND_UI.get(kind, ("Like", ""))[0]
                         say(f"Thêm [{tag} · {PROVIDERS[prov]['name']}]: {task_label(t)}", "info")
-        barrier = threading.Barrier(len(new)) if first and opts.sync and len(new) > 1 else None
+        barrier = threading.Barrier(len(new)) if first and opts.sync and 1 < len(new) <= 12 else None
         for t in new:
             th = threading.Thread(
                 target=worker,
@@ -2580,20 +4592,16 @@ def run(clients: dict[str, Tik], opts) -> list[dict]:
                         if time.time() - last_scan >= 10:
                             scan_targets()
                             last_scan = time.time()
-                        save_state()
                         live.update(build_dashboard(clients, opts), refresh=True)
-                        STOP.wait(1.0)
+                        STOP.wait(2.2 if len(TASKS) > 30 else 1.5)
             finally:
                 LIVE_MODE = False
         else:
             say(f"Sẵn sàng — {len(read_entries(opts))} mục tiêu × {len(clients)} web — chạy tới khi bấm Ctrl+C", "info")
-            last_scan = 0.0
             while not STOP.is_set():
-                if time.time() - last_scan >= 5:
-                    scan_targets()
-                    last_scan = time.time()
+                scan_targets()
                 save_state()
-                STOP.wait(1.0)
+                STOP.wait(10)
     except KeyboardInterrupt:
         STOP.set()
         LIVE_MODE = False
@@ -2602,9 +4610,12 @@ def run(clients: dict[str, Tik], opts) -> list[dict]:
         LIVE_MODE = False
 
     STOP.set()
-    usage_save(force=True)
+    join_deadline = time.time() + 6.0
     for th in threads:
-        th.join(timeout=2)
+        left = join_deadline - time.time()
+        if left <= 0:
+            break
+        th.join(timeout=min(0.5, left))
     save_state(force=True)
     return list(TASKS.values())
 
@@ -2764,7 +4775,7 @@ def main() -> int:
         "--concurrency",
         type=int,
         default=0,
-        help="số request API chạy song song (0 = tự động: 3 nếu 1 IP, hoặc theo số proxy)",
+        help="số request API chạy song song (0 = tự động: 4 nếu 1 IP, hoặc theo số proxy)",
     )
     ap.add_argument(
         "--pace",
@@ -2791,17 +4802,63 @@ def main() -> int:
     ap.add_argument("--plain", action="store_true", help="dùng giao diện log thường (không dùng bảng Rich)")
     ap.add_argument("--split", action="store_true", help="tách mỗi web thành 1 dòng riêng trong bảng Rich")
     ap.add_argument("--fresh", action="store_true", help="bỏ qua tik_state.json cũ để lấy lại Gốc/Sau mới từ đầu")
+    ap.add_argument(
+        "--turnstile",
+        choices=("auto", "camoufox", "ez", "ez-service", "capmonster", "off"),
+        default=os.getenv("TIK_TURNSTILE", "auto"),
+        help="cách giải Turnstile human_check: auto (mặc định) / ez (Chrome local) / "
+        "ez-service (gọi EzSolver service) / capmonster / off",
+    )
+    ap.add_argument(
+        "--capmonster-key",
+        default=os.getenv("CAPMONSTER_API_KEY", ""),
+        help="API key CapMonster Cloud (hoặc biến CAPMONSTER_API_KEY)",
+    )
+    ap.add_argument(
+        "--ezsolver-url",
+        default=os.getenv("EZSOLVER_URL", ""),
+        help="URL EzSolver service (mặc định http://127.0.0.1:8191 khi dùng --turnstile ez-service)",
+    )
+    ap.add_argument(
+        "--turnstile-timeout",
+        type=float,
+        default=float(os.getenv("TIK_TURNSTILE_TIMEOUT", "60")),
+        help="timeout mỗi lần giải Turnstile (giây, mặc định 60)",
+    )
+    ap.add_argument(
+        "--turnstile-headless",
+        action="store_true",
+        help="chạy Chrome headless thật (Turnstile thường từ chối 600010; mặc định đã ẩn cửa sổ nên không cần dùng)",
+    )
+    ap.add_argument(
+        "--turnstile-show",
+        action="store_true",
+        default=os.getenv("TIK_TURNSTILE_SHOW", "").strip().lower() in ("1", "true", "yes", "on"),
+        help="hiện cửa sổ Chrome của solver local để debug (mặc định ẩn ngoài màn hình, không hiện taskbar)",
+    )
+    ap.add_argument(
+        "--turnstile-workers",
+        type=int,
+        default=int(os.getenv("TIK_TURNSTILE_WORKERS", "0") or 0),
+        help="số cửa sổ Chrome ẩn giải Turnstile song song (0 = tự động theo CPU/RAM: 1 trên VPS yếu, 2, 3 trên máy mạnh)",
+    )
     ap.add_argument("--base", default=BASE, help=argparse.SUPPRESS)
     opts = ap.parse_args()
     opts.workers = max(1, opts.workers)
+    opts.turnstile_workers = max(0, opts.turnstile_workers)
 
     if not opts.no_proxy and not opts.proxy_file and os.path.exists(PROXY_FILE):
         opts.proxy_file = PROXY_FILE
     proxies = [] if opts.no_proxy else read_proxies(opts.proxy_file)
     if opts.concurrency <= 0:
-        opts.concurrency = min(opts.workers, max(3, len(proxies))) if proxies else min(opts.workers, 2)
+        if len(proxies) > 1:
+            opts.concurrency = min(opts.workers, max(4, len(proxies)))
+        elif len(proxies) == 1:
+            opts.concurrency = min(opts.workers, 2)
+        else:
+            opts.concurrency = min(opts.workers, 4)
     if opts.pace < 0:
-        opts.pace = 0.05 if proxies else 1.5
+        opts.pace = max(0.05, 1.5 / len(proxies)) if len(proxies) > 1 else (1.0 if len(proxies) == 1 else 1.5)
 
     if not opts.file and not opts.user and os.path.exists(LIST_FILE):
         opts.file = LIST_FILE
@@ -2825,12 +4882,35 @@ def main() -> int:
         return 1
     opts.video_mode = resolve_video_mode(opts.mode, entries)
 
+    ez_url = opts.ezsolver_url.strip()
+    if opts.turnstile == "ez-service" and not ez_url:
+        ez_url = "http://127.0.0.1:8191"
+    try:
+        hc_solver = TurnstileSolver(
+            mode=opts.turnstile,
+            capmonster_key=opts.capmonster_key,
+            ezsolver_url=ez_url,
+            timeout=opts.turnstile_timeout,
+            headless=opts.turnstile_headless,
+            hidden=not opts.turnstile_show,
+            workers=opts.turnstile_workers,
+        )
+    except RuntimeError as e:
+        print(f"Lỗi Turnstile: {e}")
+        return 1
+    atexit.register(hc_solver.close)
+    if hc_solver.enabled:
+        say(f"Turnstile solver: {hc_solver.describe()}", "info")
+    else:
+        say("Turnstile solver đang tắt (--turnstile off) — API sẽ trả human_check", "warn")
+
     CLIENTS.clear()
     active_providers: list[str] = []
+    pool_sz = max(64, opts.workers * 2) if len(proxies) > 1 else max(8, opts.concurrency * 4)
     for prov in opts.providers:
         meta = PROVIDERS[prov]
         if prov == "leofame":
-            CLIENTS["leofame"] = LeofameTik(proxies=proxies, pool=max(32, opts.workers))
+            CLIENTS["leofame"] = LeofameTik(proxies=proxies, pool=max(8, opts.concurrency * 4) if len(proxies) <= 1 else max(32, opts.workers))
             active_providers.append("leofame")
             continue
         cli = Tik(
@@ -2838,9 +4918,10 @@ def main() -> int:
             token=opts.token,
             cookie=opts.cookie,
             proxies=proxies,
-            pool=max(64, opts.workers * 2),
+            pool=pool_sz,
             provider=prov,
             landings=meta["landings"],
+            hc_solver=hc_solver,
         )
         say(
             f"{meta['name']}: lấy token... ({len(proxies)} proxy)"
@@ -2859,7 +4940,25 @@ def main() -> int:
                 active_providers.append(prov)
                 say(f"{meta['name']}: không lấy được token mới, dùng token đã truyền", "warn")
             else:
-                say(f"{meta['name']}: {e}", "warn")
+                msg_low = str(e).lower()
+                if "429" in msg_low:
+                    pause_reason = "Chờ lấy token lại (429 rate limit)"
+                elif "403" in msg_low or "waf" in msg_low:
+                    pause_reason = "Chờ lấy token lại (Cloudflare chặn)"
+                else:
+                    pause_reason = "Chờ lấy token lại"
+                ep_cool = max((getattr(ep, "_tok_cool_until", 0.0) for ep in cli.endpoints), default=0.0)
+                wake = ep_cool if ep_cool > time.time() else time.time() + 120.0
+                STAT_SKIP_UNTIL[prov] = wake
+                with PAUSE_LOCK:
+                    p_st = PROVIDER_PAUSES.setdefault(
+                        prov, {"until": 0.0, "reason": "", "consec_503": 0, "breaker": 0}
+                    )
+                    p_st["until"] = wake
+                    p_st["reason"] = pause_reason
+                CLIENTS[prov] = cli
+                active_providers.append(prov)
+                say(f"{meta['name']}: {e} — giữ trong danh sách và tự thử lại lúc {clock(wake)}", "warn")
 
     if not active_providers:
         return 1

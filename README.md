@@ -37,14 +37,23 @@ Biến môi trường (không bắt buộc tất cả):
 | `ADMIN_IDS` | Danh sách Telegram user id admin, cách nhau dấu phẩy | `8249205817,8898990568` |
 | `PORT` | Cổng HTTP `/healthz` | `8080` |
 | `DATA_DIR` | Thư mục dữ liệu runtime | `./data` |
+| `TIK_TURNSTILE` | Cách giải Turnstile: `auto` / `ez` / `capmonster` / `ez-service` / `camoufox` / `off` | `auto` |
+| `TIK_TURNSTILE_TIMEOUT` | Giây chờ tối đa mỗi token Turnstile | `60` |
+| `TIK_TURNSTILE_HEADLESS` | `1` = chạy Chrome ẩn hoàn toàn (headless) | `0` |
+| `TIK_TURNSTILE_SHOW` | `1` = hiện cửa sổ Chrome khi giải (mặc định ẩn) | `0` |
+| `TIK_TURNSTILE_WORKERS` | Số cửa sổ Chrome giải song song, `0` = tự tính | `0` |
+| `CAPMONSTER_API_KEY` | Key CapMonster Cloud (khi `TIK_TURNSTILE=capmonster` hoặc `auto`) | trống |
+| `EZSOLVER_URL` | URL EzSolver service (khi `TIK_TURNSTILE=ez-service` hoặc `auto`) | trống |
 
 - `BOT_TOKEN` **không bao giờ** được ghi vào repo/file công khai. Khi chạy trên máy này, `scripts/start_local.ps1` lưu token vào `data/bot_token.txt` (thư mục `data/` đã nằm trong `.gitignore`) và `watchdog` đọc lại từ đó sau khi reboot.
 - Admin mặc định trong `app/config.py`: `DEFAULT_ADMINS = "8249205817,8898990568"` (chủ bot `8249205817`).
 - Không còn token bảng web, URL public, hạn mức ngày hay giới hạn số mục tiêu — đã bỏ hoàn toàn.
+- Bot và engine đặt `trust_env = False` (bỏ qua `HTTP_PROXY`/`HTTPS_PROXY` của máy); `start_local.ps1` và `watchdog.ps1` cũng xoá các biến proxy trước khi chạy bot. Nhờ vậy `getUpdates` đi thẳng tới `api.telegram.org`, không bị proxy tạm làm `ReadTimeout`.
+- Với `TIK_TURNSTILE=auto`, thứ tự ưu tiên: có `CAPMONSTER_API_KEY` → CapMonster; có `EZSOLVER_URL` → EzSolver service; còn lại → Chrome local qua `nodriver` (cần đã cài Google Chrome). Đặt `TIK_TURNSTILE=off` nếu muốn tắt hẳn solver.
 
 ## 2. Chạy nhanh
 
-Yêu cầu: Python 3.10+ (Render dùng 3.12.7).
+Yêu cầu: Python 3.10+ (Render dùng 3.12.7). Để giải Turnstile bằng Chrome local cần cài Google Chrome; hoặc dùng CapMonster (`CAPMONSTER_API_KEY`) / EzSolver service (`EZSOLVER_URL`) / tắt bằng `TIK_TURNSTILE=off`.
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -207,9 +216,11 @@ File trong `scripts/` (PowerShell 5.1, ASCII):
 
 Cơ chế:
 
-- `scripts/start_local.ps1`: ghi `data/bot_token.txt`, dừng watchdog/bot cũ (không bao giờ đụng PID 2136), chạy `watchdog.ps1` ẩn.
-- `scripts/watchdog.ps1`: đảm bảo 1 instance (`data/watchdog.pid`), chạy `python -m app.main` ẩn, ghi `data/bot.pid`, log ra `data/watchdog.log`; nếu bot thoát/crash thì chờ 5 giây rồi chạy lại. Token lấy từ `$env:BOT_TOKEN` hoặc `data/bot_token.txt`.
+- `scripts/start_local.ps1`: ghi `data/bot_token.txt`, dừng watchdog/bot cũ (không bao giờ đụng PID 2136), chạy `watchdog.ps1` ẩn; xoá `PUBLIC_URL`/`RENDER_EXTERNAL_URL` và các biến proxy trước khi chạy.
+- `scripts/watchdog.ps1`: đảm bảo 1 instance (`data/watchdog.pid`), chạy `python -m app.main` ẩn, ghi `data/bot.pid`, log ra `data/watchdog.log`; nếu bot thoát/crash thì chờ 5 giây rồi chạy lại. Token lấy từ `$env:BOT_TOKEN` hoặc `data/bot_token.txt`. Cũng xoá biến proxy để bot không bị `ReadTimeout` khi gọi Telegram.
 - `scripts/install_autostart.ps1`: tạo `TikTokBoostBot.lnk` trong Startup folder, gọi watchdog ẩn mỗi lần đăng nhập.
+
+Healthcheck local: `http://127.0.0.1:8080/healthz` → `ok`. Watchdog tự lo phần treo/crash trên máy; **UptimeRobot không thể monitor `localhost`** — muốn dùng UptimeRobot phải có URL công khai (xem mục 11).
 
 Dừng hẳn:
 
@@ -229,6 +240,7 @@ Lưu ý: bot chỉ chạy khi máy bật/không ngủ. Máy tắt hoặc sleep t
 - **Plan free** tự ngủ sau ~15 phút không có request → không phù hợp treo 24/7 thật sự.
 - Muốn chạy **24/7** trên Render: nâng plan trả phí (Starter+) và bật disk (bỏ comment khối `disk` trong `render.yaml`, đổi `DATA_DIR=/var/data`) để giữ `data/` sau restart.
 - Deploy tự động bằng API (tùy chọn): `.\scripts\deploy_render.ps1 -RenderApiKey "rnd_xxx" -BotToken "<token>"`.
+- **UptimeRobot** (chỉ khi có URL công khai): tạo HTTP(s) monitor trỏ tới `https://<service>.onrender.com/healthz`, chu kỳ 5 phút. Monitor này giữ service Render free không ngủ; nó **không** trỏ được vào `127.0.0.1`/`localhost` của máy Windows. Trên Render cũng nên đặt `TIK_TURNSTILE=capmonster` (kèm `CAPMONSTER_API_KEY`) hoặc `ez-service` (kèm `EZSOLVER_URL`) vì runtime Python thuần không có Chrome cho solver local.
 
 ## 12. Cấu trúc thư mục
 
@@ -242,8 +254,8 @@ app/
   rules.py         # quy tắc (9 khoá, không hạn mức)
   accounts.py      # AccountBook: mỗi dòng 1 tài khoản
   targets.py       # TargetBook: mỗi dòng 1 mục tiêu, không giới hạn
-  engine.py        # BoostEngine: dựng client, start/stop, báo cáo
-  tik_core.py      # engine gốc (HTTP client, worker, usage)
+  engine.py        # BoostEngine: dựng client, solver Turnstile, start/stop, báo cáo
+  tik_core.py      # engine gốc (HTTP client, worker, usage, TurnstileSolver)
   web.py           # HTTP tối giản /healthz
 scripts/
   start_local.ps1       # chạy local ẩn + watchdog
@@ -269,8 +281,11 @@ Test offline (không gọi mạng TikTok/Telegram) kiểm tra cấu hình, accou
 | Triệu chứng | Cách xử lý |
 |-------------|------------|
 | Bot không trả lời | Xem `data/bot.log` và `data/watchdog.log`; kiểm tra `data/bot.pid` còn sống |
+| Bot lúc được lúc không, log `ReadTimeout` | Proxy tạm của máy (`HTTP_PROXY`/`HTTPS_PROXY`) chặn `api.telegram.org`; chạy lại `.\scripts\start_local.ps1` (script đã xoá proxy env, bot đặt `trust_env=False`) |
 | `409 Conflict` | Có 2 poller cùng token — chạy lại `.\scripts\start_local.ps1` để dừng bản cũ |
 | Bot chết liên tục | `watchdog` tự chạy lại sau 5 giây; xem lỗi trong `data/bot.err.log` |
 | `GET /healthz` không lên | Cổng `PORT` bị chiếm; đổi `-Port` khi chạy `start_local.ps1` |
-| Render free bị ngủ | Nâng plan Starter+ và bật disk như mục 11 |
+| Turnstile không có token | Kiểm tra Chrome đã cài (chế độ `ez`/`auto` local), hoặc đặt `CAPMONSTER_API_KEY` / `EZSOLVER_URL`; tắt bằng `TIK_TURNSTILE=off` |
+| UptimeRobot báo down / không tạo được monitor localhost | UptimeRobot cần URL công khai; dùng URL Render `https://<service>.onrender.com/healthz` hoặc bỏ qua vì watchdog đã tự restart local |
+| Render free bị ngủ | Nâng plan Starter+ và bật disk như mục 11; hoặc UptimeRobot ping `/healthz` mỗi 5 phút (ngủ theo chính sách free vẫn có thể xảy ra) |
 | Muốn thu hồi quyền ai đó | Admin bấm **👥 Người dùng** → chọn **Thu hồi** |

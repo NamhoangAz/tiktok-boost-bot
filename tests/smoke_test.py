@@ -29,6 +29,7 @@ for k in ("RENDER_EXTERNAL_URL", "PUBLIC_URL", "PANEL_TOKEN", "BOT_TOKEN"):
     os.environ.pop(k, None)
 os.environ["DATA_DIR"] = str(TMP)
 os.environ["ADMIN_IDS"] = "8249205817,8898990568"
+os.environ["TIK_TURNSTILE"] = "off"   # test offline: không dựng Chrome/CapMonster
 
 _sock = socket.socket()
 _sock.bind(("127.0.0.1", 0))
@@ -278,8 +279,14 @@ for prov in ("tikfollowers", "tikfames", "leofame"):
 cl_tf = clients["tikfollowers"]
 check("client tikfollowers dùng acc tk1", len(cl_tf.endpoints) == 1 and cl_tf.endpoints[0].acct_name == "tikfollowers:tk1")
 check("acc tk1 không bị đặt cap", getattr(cl_tf.endpoints[0], "acct_cap", 0) == 0)
-check("acc tk1 không bao giờ capped()", cl_tf.endpoints[0].capped() is False and cl_tf.has_capacity() is True)
+check("Endpoint mới không còn capped()/has_capacity()", not hasattr(cl_tf.endpoints[0], "capped") and not hasattr(cl_tf, "has_capacity"))
 check("acc tk1 giữ proxy", cl_tf.endpoints[0].proxy == "http://user:pass@1.2.3.4:8000")
+check("session bỏ proxy env (trust_env=False)",
+      tik_core._LC_SESSION.trust_env is False and cl_tf.endpoints[0].s.trust_env is False
+      and cl_tf.web.trust_env is False and clients["leofame"].endpoints[0].s.trust_env is False)
+sol_off = engine._make_solver()
+check("_make_solver đọc TIK_TURNSTILE=off", sol_off.backend == "off" and not sol_off.enabled and "tắt" in sol_off.describe())
+sol_off.close()
 check("client tikfames fallback ẩn danh", clients["tikfames"].endpoints[0].acct_name == "tikfames:tikfames-anon")
 check("client leofame dùng acc leo1", clients["leofame"].endpoints[0].acct_name == "leofame:leo1")
 check("leofame endpoint có UA desktop", "Chrome" in clients["leofame"].endpoints[0].s.headers.get("user-agent", ""))
@@ -315,6 +322,9 @@ tik_core.run = fake_run
 try:
     ok, msg = eng.start()
     check("engine.start() thành công với run giả lập", ok and eng.running(), msg)
+    check("engine.start() ghi chú Turnstile", "Turnstile" in msg and "tắt" in msg, msg)
+    check("engine.start() đặt TOKEN_CACHE_FILE vào data dir",
+          tik_core.TOKEN_CACHE_FILE == str(eng_store.dir / "tik_token_cache.json"), tik_core.TOKEN_CACHE_FILE)
     deadline = time.time() + 3
     while "opts" not in run_calls and time.time() < deadline:
         time.sleep(0.02)
@@ -398,6 +408,9 @@ section("8. bot Telegram — duyệt người dùng, nút bấm, lệnh, callbac
 bot_store = Store(TMP / "bot_unit")
 bot_engine = BoostEngine(bot_store)
 bot = TelegramBot("TEST-TOKEN", bot_store, bot_engine)
+check("bot session bỏ proxy env", bot._session.trust_env is False)
+check("bot redact token khỏi log", bot.token not in bot._redact(f"POST https://api.telegram.org/bot{bot.token}/getUpdates"))
+check("bot _tmo đổi float -> (connect, read)", bot._tmo(40) == (8.0, 40.0) and bot._tmo((3, 9)) == (3.0, 9.0))
 
 sent: list[tuple] = []
 calls: list[str] = []
@@ -708,11 +721,16 @@ check("README không còn hướng dẫn bảng web/backup cũ",
       all(x not in readme for x in ("PANEL_TOKEN", "/backup", "/restore", "/panel", "account_daily_cap")))
 
 req = (ROOT / "requirements.txt").read_text(encoding="utf-8")
-check("requirements có requests + rich", "requests" in req and "rich" in req)
+check("requirements có requests + rich + nodriver", "requests" in req and "rich" in req and "nodriver" in req)
+check("requirements bỏ curl_cffi/websocket-client cũ", "curl_cffi" not in req and "websocket" not in req)
+check("đã xoá app/cf_proxy.py + cf_turnstile.py cũ", not (ROOT / "app" / "cf_proxy.py").exists() and not (ROOT / "app" / "cf_turnstile.py").exists())
 
 wd = (ROOT / "scripts" / "watchdog.ps1").read_text(encoding="utf-8")
 check("watchdog đọc bot_token.txt + tự khởi động lại", "bot_token.txt" in wd and "WaitForExit" in wd and "Start-Process" in wd)
 check("watchdog không chứa token thật", not __import__("re").search(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b", wd))
+for pname in ("watchdog.ps1", "start_local.ps1"):
+    txt = (ROOT / "scripts" / pname).read_text(encoding="utf-8")
+    check(f"{pname} xoá proxy env trước khi chạy bot", "HTTP_PROXY" in txt and "HTTPS_PROXY" in txt and "Remove-Item" in txt)
 
 # không được có secret thật (bot token dạng <số>:<chuỗi>) trong bất kỳ file repo nào
 import re as _re

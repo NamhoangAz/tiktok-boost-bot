@@ -54,6 +54,12 @@ $env:BOT_TOKEN = $BotToken
 $env:ADMIN_IDS = $AdminIds
 $env:PORT = "$Port"
 $env:DATA_DIR = $DataDir
+Remove-Item Env:PUBLIC_URL -ErrorAction SilentlyContinue
+Remove-Item Env:RENDER_EXTERNAL_URL -ErrorAction SilentlyContinue
+# Bo proxy env tam (vd HTTP_PROXY=127.0.0.1:42987) de bot goi Telegram truc tiep, khong bi ReadTimeout.
+foreach ($proxyVar in @("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")) {
+    Remove-Item -Path ("Env:" + $proxyVar) -ErrorAction SilentlyContinue
+}
 
 $script = Join-Path $PSScriptRoot "watchdog.ps1"
 $wd = Start-Process -FilePath "powershell.exe" `
