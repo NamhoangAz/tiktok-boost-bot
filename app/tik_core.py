@@ -885,6 +885,37 @@ def _lowmem_on() -> bool:
     return (os.getenv("TIK_TURNSTILE_LOWMEM") or "1").strip().lower() not in ("0", "false", "no", "off")
 
 
+def _patch_nodriver_connect_wait() -> None:
+    """nodriver chi cho Chrome ~2.75s mo debug port (5 lan x 0.5s).
+
+    Render free 0.15 CPU: Chrome can >5s moi bind port -> 'Failed to connect to browser'.
+    Patch HTTPApi.get('version') de retry toi khi port san sang (mac dinh 60s).
+    """
+    try:
+        from nodriver.core import browser as _nb
+    except Exception:  # noqa: BLE001
+        return
+    if getattr(_nb.HTTPApi, "_tik_wait_patched", False):
+        return
+    _orig_get = _nb.HTTPApi.get
+    wait_s = float((os.getenv("TIK_ND_CONNECT_WAIT") or "60").strip() or "60")
+
+    async def _get(self, endpoint):
+        if str(endpoint) != "version":
+            return await _orig_get(self, endpoint)
+        deadline = time.time() + wait_s
+        while True:
+            try:
+                return await _orig_get(self, endpoint)
+            except Exception:
+                if time.time() >= deadline:
+                    raise
+                await asyncio.sleep(0.4)
+
+    _nb.HTTPApi.get = _get
+    _nb.HTTPApi._tik_wait_patched = True
+
+
 def _lowmem_linux_args() -> list[str]:
     """Co Chrome cho Render free (512MB / 0.15 CPU): gop tien trinh + ha heap V8 de khong bi OOM."""
     if os.name == "nt" or not _lowmem_on():
@@ -1428,12 +1459,29 @@ class _LocalEzTurnstile:
                 exe = _find_chrome_exe()
             except Exception:  # noqa: BLE001
                 exe = _find_bundled_chrome_exe()
-            self._browser = await uc.start(
-                browser_executable_path=(exe or None),
-                headless=self.headless,
+            _patch_nodriver_connect_wait()
+            from nodriver.core.browser import Browser as _NdBrowser
+            from nodriver.core.config import Config as _NdConfig
+
+            cfg = _NdConfig(
                 user_data_dir=self._profile_dir,
+                headless=self.headless,
+                browser_executable_path=(exe or None),
                 browser_args=args,
+                sandbox=False,
             )
+            br = _NdBrowser(cfg)
+            try:
+                await br.start()
+            except Exception:
+                # Chrome da spawn nhung chua kip mo debug port (Render 0.15 CPU):
+                # don sach process truoc khi bao loi de khong ngon RAM.
+                try:
+                    br.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+            self._browser = br
             if self.hidden:
                 await self._hide_browser_windows(expect=1)
                 await asyncio.sleep(0.08)
