@@ -177,12 +177,12 @@ def _write_wireproxy_conf(wdir: str, prof: dict) -> str:
     if not addr and prof.get("addresses"):
         addr = prof["addresses"][0]
     ep = _resolve_endpoint(prof.get("endpoint", ""))
-    dns = ", ".join(prof.get("dns") or []) or "1.1.1.1"
+    # KHONG dua DNS = 1.1.1.1 vao [Interface]: wireproxy se SystemDNS=true va resolve
+    # hostname dich bang resolver cua host (Render DNS), tranh treo DNS qua tunnel.
     conf = (
         "[Interface]\n"
         f"Address = {addr}\n"
         f"PrivateKey = {prof.get('private_key', '')}\n"
-        f"DNS = {dns}\n"
         "MTU = 1280\n"
         "\n"
         "[Peer]\n"
@@ -262,6 +262,25 @@ def _trace_via(port: int) -> dict:
         "warp": tr.get("warp", ""),
         "org": org,
     }
+
+
+def _wg_metrics() -> dict:
+    """Doc /metrics cua wireproxy (-i 127.0.0.1:<port+1>): handshake + tx/rx bytes."""
+    import urllib.request
+
+    url = f"http://127.0.0.1:{warp_port() + 1}/metrics"
+    try:
+        with urllib.request.urlopen(url, timeout=2.5) as r:
+            txt = r.read().decode("utf-8", "replace")
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"{type(e).__name__}: {str(e)[:80]}"}
+    out: dict = {}
+    for ln in txt.splitlines():
+        s = ln.strip()
+        for k in ("endpoint", "last_handshake_time_sec", "last_handshake_time_nsec", "tx_bytes", "rx_bytes"):
+            if s.startswith(k + "="):
+                out[k] = s.split("=", 1)[1][:48]
+    return out
 
 
 def _stop_proc() -> None:
@@ -353,7 +372,7 @@ def _start_locked() -> str:
         lf = subprocess.DEVNULL  # type: ignore[assignment]
     try:
         proc = subprocess.Popen(
-            [wpx, "-c", conf],
+            [wpx, "-c", conf, "-i", f"127.0.0.1:{port + 1}"],
             cwd=wdir,
             env=_env(),
             stdout=lf,
@@ -380,16 +399,27 @@ def _start_locked() -> str:
             err = f"wireproxy exited rc={proc.returncode}: {_log_tail(log_path, 200)}"
             break
         if _port_open(port):
+            # Uu tien IP literal (khong phu thuoc DNS): tunnel song la thay warp=on
             try:
-                tr = _trace_via(port)
-                if tr.get("warp") == "on" and tr.get("ip"):
+                txt = _socks_probe(port, "https://1.1.1.1/cdn-cgi/trace", timeout=7.0)
+                t2 = dict(ln.split("=", 1) for ln in txt.splitlines() if "=" in ln)
+                if t2.get("warp") == "on" and t2.get("ip"):
+                    tr = t2
                     break
-                err = f"trace chua qua WARP: {tr}"
+                err = f"1.1.1.1 trace chua qua WARP: {t2}"
             except Exception as e:  # noqa: BLE001
                 err = f"{type(e).__name__}: {str(e)[:120]}"
         time.sleep(0.8)
     if tr.get("warp") != "on" or not tr.get("ip"):
-        _STATE["error"] = err or f"WARP khong len sau 25s; log: {_log_tail(log_path, 200)}"
+        _STATE["error"] = err or f"WARP khong len sau 25s; log: {_log_tail(log_path, 240)}"
+        # Luu metrics + log truoc khi kill de /diag thay handshake co len khong
+        try:
+            _STATE["last_diag"] = {
+                "metrics": _wg_metrics(),
+                "log": _log_tail(log_path, 1200),
+            }
+        except Exception:  # noqa: BLE001
+            pass
         _stop_proc()
         return ""
     _STATE["error"] = ""
@@ -431,6 +461,8 @@ def warp_info(ensure: bool = False) -> dict:
         "error": _STATE.get("error") or "",
     }
     port = warp_port()
+    if running and _port_open(port + 1):
+        info["metrics"] = _wg_metrics()
     if running and _port_open(port):
         # Thu IP literal (khong can DNS): phan biet tunnel chet vs DNS hong
         for key, url in (("raw_http", "http://1.1.1.1/cdn-cgi/trace"), ("raw_https", "https://1.1.1.1/cdn-cgi/trace")):
@@ -444,9 +476,11 @@ def warp_info(ensure: bool = False) -> dict:
             info["via"] = _trace_via(port)
         except Exception as e:  # noqa: BLE001
             info["via_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+    if not running and _STATE.get("last_diag"):
+        info["last_diag"] = _STATE["last_diag"]
     lp = _STATE.get("log_path") or ""
-    if lp:
-        tail = _log_tail(lp, 1600)
+    if lp and running:
+        tail = _log_tail(lp, 1200)
         if tail:
             info["log"] = tail
     return info
