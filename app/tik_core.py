@@ -1454,6 +1454,16 @@ class _LocalEzTurnstile:
                 args = [a for a in args if not a.startswith("--js-flags=")] + lm + [
                     "--js-flags=--max-old-space-size=128 --max-semi-space-size=8",
                 ]
+                # Egress qua Cloudflare WARP (wireproxy SOCKS5) de Turnstile khong thay
+                # AWS datacenter IP (600010). WARP tat/loi -> Chrome chay truc tiep.
+                try:
+                    from . import warp as _warp
+
+                    _px = await asyncio.to_thread(_warp.ensure_warp)
+                    if _px:
+                        args.append("--proxy-server=" + _px)
+                except Exception:  # noqa: BLE001
+                    pass
             if self.hidden:
                 args.extend(self.HIDDEN_ARGS)
             if self.hidden:

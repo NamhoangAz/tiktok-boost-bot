@@ -2,3 +2,4 @@ requests>=2.31,<3
 rich>=13.7,<15
 nodriver>=0.38
 patchright>=1.64.4
+PySocks>=1.7.1
