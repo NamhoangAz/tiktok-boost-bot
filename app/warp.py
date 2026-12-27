@@ -92,6 +92,7 @@ def _bin(name: str) -> str:
 # Fallback tai binary luc runtime neu build khong chay fetch_warp.py (buildCommand cu).
 _WGCF_URL = "https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_amd64"
 _WIREPROXY_URL = "https://github.com/pufferffish/wireproxy/releases/download/v1.1.3/wireproxy_linux_amd64.tar.gz"
+_USQUE_URL = "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_amd64.zip"
 
 
 def _download(url: str, timeout: float = 90.0) -> bytes:
@@ -135,6 +136,23 @@ def _ensure_bins() -> str:
             f.write(data)
         os.replace(wpx + ".part", wpx)
         os.chmod(wpx, 0o755)
+    usq = _bin("usque")
+    if not (os.path.exists(usq) and os.path.getsize(usq) > 1_000_000):
+        import io
+        import zipfile
+
+        blob = _download(_USQUE_URL)
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            name = next((n for n in zf.namelist() if os.path.basename(n) == "usque"), "")
+            if not name:
+                return "khong thay usque trong zip"
+            data = zf.read(name)
+        if len(data) < 1_000_000:
+            return f"usque qua nho: {len(data)}"
+        with open(usq + ".part", "wb") as f:
+            f.write(data)
+        os.replace(usq + ".part", usq)
+        os.chmod(usq, 0o755)
     return ""
 
 
@@ -405,7 +423,135 @@ def _log_tail(path: str, n: int = 300) -> str:
         return ""
 
 
+def _start_usque_locked() -> str:
+    """WARP MASQUE (usque): register + socks5 (QUIC, fallback --http2) + localproxy A-only."""
+    wdir = _warp_dir()
+    ub = _bin("usque")
+    if not (os.path.exists(ub) and os.path.getsize(ub) > 1_000_000):
+        berr = _ensure_bins()
+        if berr:
+            _STATE["error"] = berr[:200]
+            return ""
+    try:
+        os.chmod(ub, 0o755)
+    except Exception:  # noqa: BLE001
+        pass
+    uconf = os.path.join(wdir, "usque-config.json")
+    port = warp_port()
+    if not (os.path.exists(uconf) and os.path.getsize(uconf) > 100):
+        for _ in (1, 2):
+            rc, out = _run([ub, "register", "-a", "-c", uconf], wdir, timeout=45)
+            if rc == 0 and os.path.exists(uconf) and os.path.getsize(uconf) > 100:
+                _STATE["error"] = ""
+                break
+            _STATE["error"] = f"usque register rc={rc}: {out[-200:]}"
+            try:
+                os.remove(uconf)
+            except Exception:  # noqa: BLE001
+                pass
+    if not (os.path.exists(uconf) and os.path.getsize(uconf) > 100):
+        return ""
+
+    log_path = os.path.join(wdir, "usque.log")
+    _STATE["log_path"] = log_path
+    env_h2 = (os.getenv("TIK_USQUE_H2") or "").strip().lower()
+    if env_h2 in ("1", "on", "true", "yes"):
+        modes = ["http2"]
+    elif env_h2 in ("0", "off", "false", "no"):
+        modes = ["quic"]
+    else:
+        modes = ["quic", "http2"]
+    tr: dict = {}
+    err = ""
+    for mode in modes:
+        _stop_proc()
+        args = [ub, "socks", "-c", uconf, "-b", "127.0.0.1", "-p", str(port)]
+        if mode == "http2":
+            args.append("--http2")
+        try:
+            lf = open(log_path, "wb")
+        except Exception:  # noqa: BLE001
+            lf = subprocess.DEVNULL  # type: ignore[assignment]
+        try:
+            proc = subprocess.Popen(
+                args,
+                cwd=wdir,
+                env=_env(),
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as e:  # noqa: BLE001
+            err = f"usque spawn: {type(e).__name__}: {e}"
+            try:
+                if lf is not subprocess.DEVNULL:
+                    lf.close()  # type: ignore[union-attr]
+            except Exception:  # noqa: BLE001
+                pass
+            continue
+        finally:
+            try:
+                if lf is not subprocess.DEVNULL:
+                    lf.close()  # type: ignore[union-attr]
+            except Exception:  # noqa: BLE001
+                pass
+        _STATE["proc"] = proc
+        dl = time.time() + 18.0
+        while time.time() < dl:
+            if proc.poll() is not None:
+                err = f"usque exited rc={proc.returncode}: {_log_tail(log_path, 220)}"
+                break
+            if _port_open(port):
+                try:
+                    txt = _socks_probe(port, "https://1.1.1.1/cdn-cgi/trace", timeout=6.0)
+                    t2 = dict(ln.split("=", 1) for ln in txt.splitlines() if "=" in ln)
+                    if t2.get("warp") == "on" and t2.get("ip"):
+                        tr = t2
+                        _STATE["usque_mode"] = mode
+                        break
+                    err = f"usque trace chua qua WARP: {t2}"
+                except Exception as e:  # noqa: BLE001
+                    err = f"{type(e).__name__}: {str(e)[:120]}"
+            time.sleep(0.7)
+        if tr.get("warp") == "on" and tr.get("ip"):
+            break
+        _STATE["last_diag"] = {"backend": "usque", "mode": mode, "err": err, "log": _log_tail(log_path, 700)}
+        _stop_proc()
+    if tr.get("warp") != "on" or not tr.get("ip"):
+        _STATE["error"] = err or f"usque khong len; log: {_log_tail(log_path, 240)}"
+        return ""
+    _STATE["error"] = ""
+    _STATE["backend"] = "usque"
+    try:
+        from . import localproxy as _lp
+
+        if _lp.start(local_port(), port):
+            return localproxy_url()
+    except Exception as e:  # noqa: BLE001
+        _STATE["lp_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+    return proxy_url()
+
+
 def _start_locked() -> str:
+    """Uu tien usque (MASQUE QUIC/HTTP2; Cloudflare da chan WireGuard o mot so region), fallback wireproxy."""
+    try:
+        r = _start_usque_locked()
+        if r:
+            return r
+    except Exception as e:  # noqa: BLE001
+        _STATE["usque_error"] = f"{type(e).__name__}: {e}"
+    err_u = _STATE.get("error") or ""
+    r2 = _start_wireproxy_locked()
+    if r2:
+        _STATE["backend"] = "wireproxy"
+        return r2
+    if err_u:
+        _STATE["error"] = f"usque: {err_u} | wireproxy: {_STATE.get('error') or ''}"[:400]
+    return ""
+
+
+def _start_wireproxy_locked() -> str:
     """Dang ky WARP + chay wireproxy + verify trace. Tra proxy url hoac ''."""
     wdir = _warp_dir()
     wgcf = _bin("wgcf")
@@ -591,6 +737,8 @@ def warp_info(ensure: bool = False, check_url: str = "") -> dict:
         "error": _STATE.get("error") or "",
         "dns_mode": (os.getenv("TIK_WARP_DNS") or "tunnel").strip().lower(),
         "endpoint": _STATE.get("endpoint") or "",
+        "backend": _STATE.get("backend") or "",
+        "usque_mode": _STATE.get("usque_mode") or "",
     }
     if ensure:
         try:
@@ -606,7 +754,7 @@ def warp_info(ensure: bool = False, check_url: str = "") -> dict:
         except Exception:  # noqa: BLE001
             pass
     port = warp_port()
-    if running and _port_open(port + 1):
+    if running and _STATE.get("backend") == "wireproxy" and _port_open(port + 1):
         info["metrics"] = _wg_metrics()
     if running and _port_open(port):
         # Thu IP literal (khong can DNS): phan biet tunnel chet vs DNS hong

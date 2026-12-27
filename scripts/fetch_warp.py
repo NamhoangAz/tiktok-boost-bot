@@ -24,6 +24,8 @@ WIREPROXY_TAG = "v1.1.3"
 WIREPROXY_URL = (
     f"https://github.com/pufferffish/wireproxy/releases/download/{WIREPROXY_TAG}/wireproxy_linux_amd64.tar.gz"
 )
+USQUE_TAG = "v5.0.0"
+USQUE_URL = f"https://github.com/Diniboy1123/usque/releases/download/{USQUE_TAG}/usque_5.0.0_linux_amd64.zip"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN_DIR = os.path.join(ROOT, "bin")
@@ -85,7 +87,22 @@ def main() -> int:
         _install(data, wpx_path)
         print(f"[fetch_warp] wireproxy {WIREPROXY_TAG} -> {wpx_path} ({len(data)} bytes)")
 
-    for p in (wgcf_path, wpx_path):
+    usq_path = os.path.join(BIN_DIR, "usque")
+    if not (os.path.exists(usq_path) and os.path.getsize(usq_path) > 1_000_000):
+        import zipfile
+
+        blob = _get(USQUE_URL)
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            name = next((n for n in zf.namelist() if os.path.basename(n) == "usque"), "")
+            if not name:
+                raise RuntimeError("khong thay binary usque trong zip")
+            data = zf.read(name)
+        if len(data) < 1_000_000:
+            raise RuntimeError(f"usque qua nho: {len(data)} bytes")
+        _install(data, usq_path)
+        print(f"[fetch_warp] usque {USQUE_TAG} -> {usq_path} ({len(data)} bytes)")
+
+    for p in (wgcf_path, wpx_path, usq_path):
         st = os.stat(p)
         os.chmod(p, st.st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         print(f"[fetch_warp] ok {os.path.basename(p)} {st.st_size} bytes")
