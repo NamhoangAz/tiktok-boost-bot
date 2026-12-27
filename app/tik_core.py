@@ -1952,8 +1952,14 @@ class _PatchrightTurnstile:
         token = ""
         console_msgs: list[str] = []
         page_errors: list[str] = []
-        net_log: list[str] = []
+        net_log: list[dict] = []
+        net_resps: list[tuple[dict, object]] = []
+        req_log: list[dict] = []
         failed_log: list[str] = []
+        t_start = time.perf_counter()
+
+        def _elapsed() -> float:
+            return round(time.perf_counter() - t_start, 1)
 
         def _snapshot() -> dict:
             d: dict = {}
@@ -1971,8 +1977,17 @@ class _PatchrightTurnstile:
                 d["widget_box"] = w.bounding_box() if w else None
                 d["console"] = console_msgs[-12:]
                 d["page_errors"] = page_errors[-6:]
-                d["net"] = net_log[-12:]
+                d["net"] = net_log[-24:]
+                d["requests"] = req_log[-40:]
                 d["failed"] = failed_log[-12:]
+                bodies = []
+                for meta, resp in net_resps[-10:]:
+                    try:
+                        txt = (resp.text() or "")[:260]
+                    except Exception as e:  # noqa: BLE001
+                        txt = f"<{type(e).__name__}: {e}>"[:120]
+                    bodies.append({**meta, "body": txt})
+                d["bodies"] = bodies
                 shot = page.screenshot(type="jpeg", quality=35)
                 import base64 as _b64
 
@@ -1990,11 +2005,21 @@ class _PatchrightTurnstile:
             page.on("pageerror", lambda e: page_errors.append(str(e)[:200]))
             page.on("requestfailed", lambda r: failed_log.append(f"{r.url[:150]} :: {r.failure}"))
 
+            def _on_request(r):
+                u = r.url or ""
+                if "challenges.cloudflare.com" in u or "tikfollowers" in u:
+                    req_log.append({"t": _elapsed(), "m": r.method, "rt": r.resource_type, "u": u[:170]})
+
             def _on_response(resp):
                 u = resp.url or ""
                 if "challenges.cloudflare.com" in u or "turnstile" in u:
-                    net_log.append(f"{resp.status} {u[:170]}")
+                    meta = {"t": _elapsed(), "s": resp.status, "u": u[:170]}
+                    net_log.append(meta)
+                    low = u.lower()
+                    if any(k in low for k in ("/pat/", "/di/", "/fo/", "/turnstile/v0/g/")):
+                        net_resps.append((meta, resp))
 
+            page.on("request", _on_request)
             page.on("response", _on_response)
             page.route(
                 target,
