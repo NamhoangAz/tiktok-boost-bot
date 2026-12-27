@@ -152,7 +152,7 @@ def ensure_virtual_display() -> str:
             logf = subprocess.DEVNULL
         try:
             _XVFB_PROC = subprocess.Popen(
-                [xvfb, disp, "-screen", "0", "1280x900x24", "-ac", "-nolisten", "tcp"],
+                [xvfb, disp, "-screen", "0", "800x600x16", "-ac", "-nolisten", "tcp"],
                 stdout=logf,
                 stderr=logf,
                 start_new_session=True,

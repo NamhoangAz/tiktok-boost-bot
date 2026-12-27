@@ -1937,8 +1937,11 @@ class _PatchrightTurnstile:
                     "--enable-features=NetworkServiceInProcess",
                     "--renderer-process-limit=1",
                     "--process-per-site",
+                    # tat site isolation: iframe challenges.cloudflare.com + frame about:blank
+                    # moi thu sinh 1 renderer ~150MB -> gop chung 1 renderer
+                    "--disable-site-isolation-trials",
+                    "--disable-features=IsolateOrigins,site-per-process,Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,GeometryOnlyCaptureOnRender,InterestFeedContentSuggestions,AutofillServerCommunication,CalculateNativeWinOcclusion",
                     "--js-flags=--max-old-space-size=128 --max-semi-space-size=8",
-                    "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,GeometryOnlyCaptureOnRender,InterestFeedContentSuggestions,AutofillServerCommunication,CalculateNativeWinOcclusion",
                     "--disable-component-extensions-with-background-pages",
                     "--disable-client-side-phishing-detection",
                     "--disable-sync",
