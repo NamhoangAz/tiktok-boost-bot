@@ -56,14 +56,35 @@ def _xvfb_sock(disp: str) -> str:
     return f"/tmp/.X11-unix/X{num}" if num else ""
 
 
+def _x_socket_live(sock: str) -> bool:
+    """Socket X11 còn nhận kết nối không (socket file sót lại sau crash không tính là sống)."""
+    if not sock or not os.path.exists(sock):
+        return False
+    import socket as _socket
+
+    s = None
+    try:
+        s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        s.settimeout(0.4)
+        s.connect(sock)
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            if s is not None:
+                s.close()
+        except Exception:
+            pass
+
+
 def _xvfb_alive(disp: str) -> bool:
-    """DISPLAY này có X server sống không (socket X11 tồn tại và tiến trình Xvfb của mình chưa chết)."""
+    """DISPLAY này có X server sống không (socket X11 nhận kết nối và tiến trình Xvfb của mình chưa chết)."""
     if not disp:
         return False
     if _XVFB_PROC is not None and _XVFB_PROC.poll() is not None:
         return False
-    sock = _xvfb_sock(disp)
-    return bool(sock) and os.path.exists(sock)
+    return _x_socket_live(_xvfb_sock(disp))
 
 
 def xvfb_status() -> dict:
@@ -75,6 +96,7 @@ def xvfb_status() -> dict:
         "proc_alive": bool(_XVFB_PROC is not None and _XVFB_PROC.poll() is None),
         "proc_rc": _XVFB_PROC.poll() if _XVFB_PROC is not None else None,
         "socket": os.path.exists(_xvfb_sock(os.getenv("DISPLAY") or _XVFB_DISPLAY)) if (_xvfb_sock(os.getenv("DISPLAY") or _XVFB_DISPLAY)) else False,
+        "socket_live": _x_socket_live(_xvfb_sock(os.getenv("DISPLAY") or _XVFB_DISPLAY)),
         "log": _XVFB_LOG,
         "log_tail": "",
     }
@@ -112,20 +134,17 @@ def ensure_virtual_display() -> str:
         disp = f":{num}"
         sock = f"/tmp/.X11-unix/X{num}"
         lock = f"/tmp/.X{num}-lock"
-        # dọn socket/lock của lần chạy trước đã chết (chỉ khi không phải X ngoài đang sống)
-        if _XVFB_PROC is not None and _XVFB_PROC.poll() is not None:
-            for p in (sock, lock):
-                try:
-                    os.unlink(p)
-                except Exception:
-                    pass
-        if os.path.exists(sock):
-            # không có tiến trình của mình nhưng socket tồn tại: coi như X ngoài (vd xvfb-run)
-            if _XVFB_PROC is None:
-                os.environ["DISPLAY"] = disp
-                _XVFB_DISPLAY = disp
-                return disp
-            continue
+        if _x_socket_live(sock):
+            # X đang sống thật (của mình hoặc xvfb-run bên ngoài) -> dùng luôn
+            os.environ["DISPLAY"] = disp
+            _XVFB_DISPLAY = disp
+            return disp
+        # socket/lock sót lại sau crash (socket chết) -> dọn rồi bật Xvfb mới
+        for p in (sock, lock):
+            try:
+                os.unlink(p)
+            except Exception:
+                pass
         try:
             os.makedirs(os.path.dirname(_XVFB_LOG), exist_ok=True)
             logf = open(_XVFB_LOG, "ab")
@@ -150,7 +169,7 @@ def ensure_virtual_display() -> str:
         _XVFB_DISPLAY = disp
         deadline = time.time() + 6.0
         while time.time() < deadline:
-            if os.path.exists(sock) and _XVFB_PROC.poll() is None:
+            if _XVFB_PROC.poll() is None and _x_socket_live(sock):
                 os.environ["DISPLAY"] = disp
                 return disp
             if _XVFB_PROC.poll() is not None:
@@ -295,10 +314,17 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
                 sysinfo["meminfo"] = " | ".join(_f.read().splitlines()[:4])
         except Exception:
             pass
-        for _cg in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/cpu.max"):
+        for _cg in (
+            "/sys/fs/cgroup/memory.max",
+            "/sys/fs/cgroup/memory.current",
+            "/sys/fs/cgroup/memory.peak",
+            "/sys/fs/cgroup/memory.events",
+            "/sys/fs/cgroup/cpu.max",
+            "/sys/fs/cgroup/cpu.stat",
+        ):
             try:
                 with open(_cg, encoding="utf-8") as _f:
-                    sysinfo[os.path.basename(_cg)] = _f.read().strip()[:120]
+                    sysinfo[os.path.basename(_cg)] = _f.read().strip()[:200]
             except Exception:
                 pass
         info["sys"] = sysinfo
