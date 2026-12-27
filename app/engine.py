@@ -428,6 +428,14 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
                     pass
             _plist.sort(reverse=True)
             sysinfo["procs"] = [f"{nm}:{rss}MB:{pid}" for rss, pid, nm in _plist[:14]]
+            for rss, pid, nm in _plist:
+                if nm.startswith("chrome") and "zygote" not in nm:
+                    try:
+                        with open(f"/proc/{pid}/cmdline", "rb") as _fc:
+                            sysinfo["chrome_cmd"] = _fc.read().decode("utf-8", "replace").replace("\x00", " ")[:1800]
+                    except Exception:
+                        pass
+                    break
         except Exception:
             pass
         info["sys"] = sysinfo
@@ -453,6 +461,7 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
         except Exception as e:  # noqa: BLE001
             info["browser_probe"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
 
+    info["code_ver"] = "dcee873+lowend"
     info["bg_solve"] = _bg_solve_snapshot()
     if solve_sk and info.get("enabled") and bg:
         info["bg_solve"] = _bg_solve_start(solve_sk, solve_su, solve_to)

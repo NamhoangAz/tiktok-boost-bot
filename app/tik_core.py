@@ -1940,7 +1940,9 @@ class _PatchrightTurnstile:
                     # tat site isolation: iframe challenges.cloudflare.com + frame about:blank
                     # moi thu sinh 1 renderer ~150MB -> gop chung 1 renderer
                     "--disable-site-isolation-trials",
-                    "--disable-features=IsolateOrigins,site-per-process,Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,GeometryOnlyCaptureOnRender,InterestFeedContentSuggestions,AutofillServerCommunication,CalculateNativeWinOcclusion",
+                    "--disable-features=IsolateOrigins,site-per-process,SpareRendererForSitePerProcess,Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,GeometryOnlyCaptureOnRender,InterestFeedContentSuggestions,AutofillServerCommunication,CalculateNativeWinOcclusion",
+                    # low-end device mode: cache nho, 16-bit color, giam RAM renderer tren may 512MB
+                    "--enable-low-end-device-mode",
                     "--js-flags=--max-old-space-size=128 --max-semi-space-size=8",
                     "--disable-component-extensions-with-background-pages",
                     "--disable-client-side-phishing-detection",
