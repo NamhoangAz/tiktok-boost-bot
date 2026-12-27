@@ -62,9 +62,21 @@ foreach ($proxyVar in @("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", 
 }
 
 $script = Join-Path $PSScriptRoot "watchdog.ps1"
-$wd = Start-Process -FilePath "powershell.exe" `
-    -ArgumentList "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", $script, "-Port", $Port, "-AdminIds", $AdminIds, "-DataDir", $DataDir `
-    -WorkingDirectory $root -PassThru -WindowStyle Hidden
+$taskName = "TikTokBoostBot"
+$useTask = $false
+try {
+    if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) { $useTask = $true }
+} catch { }
+if ($useTask) {
+    # Chay duoi Task Scheduler (svchost) de watchdog khong bi kill khi dong terminal/OpenCode.
+    Start-ScheduledTask -TaskName $taskName
+    $wdLabel = "task=$taskName"
+} else {
+    $wd = Start-Process -FilePath "powershell.exe" `
+        -ArgumentList "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", $script, "-Port", $Port, "-AdminIds", $AdminIds, "-DataDir", $DataDir `
+        -WorkingDirectory $root -PassThru -WindowStyle Hidden
+    $wdLabel = "pid=$($wd.Id)"
+}
 
 $deadline = (Get-Date).AddSeconds(15)
 while ((Get-Date) -lt $deadline) {
@@ -75,7 +87,7 @@ while ((Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 500
 }
 
-Write-Host "[start_local] watchdog pid=$($wd.Id) port=$Port data=$DataDir"
+Write-Host "[start_local] watchdog $wdLabel port=$Port data=$DataDir"
 if (Test-Path $pidFile) {
     Write-Host "[start_local] bot pid=$(Get-Content $pidFile)"
 }

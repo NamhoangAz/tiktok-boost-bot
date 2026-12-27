@@ -207,7 +207,7 @@ File trong `scripts/` (PowerShell 5.1, ASCII):
 # 1) Khởi động bot ẩn + watchdog (tự restart sau 5s nếu crash)
 .\scripts\start_local.ps1 -BotToken "<token>"
 
-# 2) Cài autostart khi đăng nhập Windows (shortcut trong Startup)
+# 2) Cài autostart khi đăng nhập Windows (Scheduled Task, độc lập với OpenCode/terminal)
 .\scripts\install_autostart.ps1
 
 # Gỡ autostart
@@ -218,7 +218,8 @@ Cơ chế:
 
 - `scripts/start_local.ps1`: ghi `data/bot_token.txt`, dừng watchdog/bot cũ (không bao giờ đụng PID 2136), chạy `watchdog.ps1` ẩn; xoá `PUBLIC_URL`/`RENDER_EXTERNAL_URL` và các biến proxy trước khi chạy.
 - `scripts/watchdog.ps1`: đảm bảo 1 instance (`data/watchdog.pid`), chạy `python -m app.main` ẩn, ghi `data/bot.pid`, log ra `data/watchdog.log`; nếu bot thoát/crash thì chờ 5 giây rồi chạy lại. Token lấy từ `$env:BOT_TOKEN` hoặc `data/bot_token.txt`. Cũng xoá biến proxy để bot không bị `ReadTimeout` khi gọi Telegram.
-- `scripts/install_autostart.ps1`: tạo `TikTokBoostBot.lnk` trong Startup folder, gọi watchdog ẩn mỗi lần đăng nhập.
+- `scripts/install_autostart.ps1`: tạo Scheduled Task `TikTokBoostBot` (trigger AtLogOn) chạy `watchdog.ps1` ẩn qua `powershell.exe -WindowStyle Hidden`; task chạy dưới Task Scheduler (`svchost`) nên **không bị kill khi đóng OpenCode/terminal**, và tự xoá shortcut Startup cũ để tránh 2 watchdog. `-Remove` xoá task + shortcut.
+- `scripts/start_local.ps1`: nếu đã có Scheduled Task `TikTokBoostBot` thì khởi động lại qua `Start-ScheduledTask` (không buộc watchdog vào tiến trình shell hiện tại); nếu chưa có task thì fallback `Start-Process` như cũ.
 
 Healthcheck local: `http://127.0.0.1:8080/healthz` → `ok`. Watchdog tự lo phần treo/crash trên máy; **UptimeRobot không thể monitor `localhost`** — muốn dùng UptimeRobot phải có URL công khai (xem mục 11).
 
