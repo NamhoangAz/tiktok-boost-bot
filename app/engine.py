@@ -460,6 +460,28 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
                 sysinfo["meminfo"] = " | ".join(_f.read().splitlines()[:4])
         except Exception:
             pass
+        try:
+            # Egress IP + Cloudflare edge (xem Turnstile co thay minh la datacenter IP khong)
+            import requests as _rq
+
+            _ct = _rq.get("https://www.cloudflare.com/cdn-cgi/trace", timeout=4).text
+            _tr = dict(ln.split("=", 1) for ln in _ct.splitlines() if "=" in ln)
+            _ij = {}
+            try:
+                _ij = _rq.get("https://ipinfo.io/json", timeout=4).json()
+            except Exception:
+                pass
+            sysinfo["net"] = {
+                "ip": _tr.get("ip") or _ij.get("ip") or "",
+                "loc": _tr.get("loc") or "",
+                "colo": _tr.get("colo") or "",
+                "warp": _tr.get("warp") or "",
+                "org": str(_ij.get("org") or "")[:60],
+                "city": str(_ij.get("city") or "")[:30],
+                "country": str(_ij.get("country") or ""),
+            }
+        except Exception as e:  # noqa: BLE001
+            sysinfo["net"] = {"error": f"{type(e).__name__}: {e}"[:120]}
         for _cg in (
             "/sys/fs/cgroup/memory.max",
             "/sys/fs/cgroup/memory.current",
@@ -543,7 +565,7 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
         except Exception as e:  # noqa: BLE001
             info["browser_probe"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
 
-    info["code_ver"] = "nd+beforeclick"
+    info["code_ver"] = "nd+netprobe"
     info["bg_solve"] = _bg_live_diag(_bg_solve_snapshot())
     if solve_sk and info.get("enabled") and bg:
         info["bg_solve"] = _bg_solve_start(solve_sk, solve_su, solve_to)

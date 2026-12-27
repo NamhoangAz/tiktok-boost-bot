@@ -837,7 +837,8 @@ force_ipv4()
 
 def _is_turnstile_sitekey(v: str | None) -> bool:
     s = (v or "").strip()
-    return s.startswith("0x4A") or s.startswith("0x1") or s.startswith("1x000")
+    # 1x000/2x000/3x000 = dummy test sitekeys cua Cloudflare (1=pass, 2=fail, 3=forced interactive)
+    return s.startswith("0x4A") or s.startswith("0x1") or s.startswith(("1x000", "2x000", "3x000"))
 
 
 def _find_chrome_exe() -> str:
@@ -2518,7 +2519,8 @@ class TurnstileSolver:
             )
         t0 = time.perf_counter()
         try:
-            return self._local.solve(sitekey, siteurl, action, self.timeout)
+            # Timeout theo tung lan goi (bg test co the dat to ngan hon self.timeout)
+            return self._local.solve(sitekey, siteurl, action, float(timeout or self.timeout))
         finally:
             self.last_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
