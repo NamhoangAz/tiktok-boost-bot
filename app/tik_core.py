@@ -858,6 +858,56 @@ def _find_chrome_exe() -> str:
     raise FileNotFoundError("Không tìm thấy Chrome — đặt CHROME_PATH hoặc dùng --turnstile capmonster")
 
 
+def _find_bundled_chrome_exe() -> str:
+    """Chrome bundled trong patchright (Render: PLAYWRIGHT_BROWSERS_PATH=0, may khong co Chrome he thong)."""
+    try:
+        import glob
+        import importlib.util
+
+        spec = importlib.util.find_spec("patchright")
+        if not spec or not spec.submodule_search_locations:
+            return ""
+        base = list(spec.submodule_search_locations)[0]
+        pats = [
+            os.path.join(base, "driver", "package", ".local-browsers", "chromium-*", "chrome-linux*", "chrome"),
+            os.path.join(base, "driver", "package", ".local-browsers", "chromium-*", "chrome-win*", "chrome.exe"),
+        ]
+        for pat in pats:
+            hits = sorted(glob.glob(pat))
+            if hits:
+                return hits[-1]
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _lowmem_on() -> bool:
+    return (os.getenv("TIK_TURNSTILE_LOWMEM") or "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _lowmem_linux_args() -> list[str]:
+    """Co Chrome cho Render free (512MB / 0.15 CPU): gop tien trinh + ha heap V8 de khong bi OOM."""
+    if os.name == "nt" or not _lowmem_on():
+        return []
+    return [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--in-process-gpu",
+        "--enable-features=NetworkServiceInProcess",
+        "--renderer-process-limit=1",
+        "--process-per-site",
+        "--disable-site-isolation-trials",
+        "--disable-features=IsolateOrigins,site-per-process,SpareRendererForSitePerProcess,Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,GeometryOnlyCaptureOnRender,InterestFeedContentSuggestions,AutofillServerCommunication,CalculateNativeWinOcclusion",
+        "--enable-low-end-device-mode",
+        "--disable-component-extensions-with-background-pages",
+        "--disable-client-side-phishing-detection",
+        "--disable-sync",
+        "--disable-default-apps",
+        "--metrics-recording-only",
+        "--disable-blink-features=AutomationControlled",
+    ]
+
+
 def _hide_chrome_windows(pid: int) -> int:
     """Đẩy cửa sổ Chrome của pid ra ngoài màn hình và bỏ khỏi taskbar/Alt+Tab."""
     if sys.platform != "win32" or not pid:
@@ -1094,6 +1144,7 @@ class _LocalEzTurnstile:
             os.environ.get("TEMP") or os.environ.get("TMP") or "/tmp",
             f"tik_ts_profile_{os.getpid()}_{int(time.time() * 1000)}",
         )
+        self.last_diag: dict = {}
 
     def _ensure_loop(self):
         if self._loop is not None:
@@ -1113,6 +1164,7 @@ class _LocalEzTurnstile:
 
     def solve(self, sitekey: str, siteurl: str, action: str = TURNSTILE_ACTION, timeout: float | None = None) -> str:
         self._ensure_loop()
+        self.last_diag = {}
         t = float(timeout or self.timeout)
         fut = asyncio.run_coroutine_threadsafe(self._solve_async(sitekey, siteurl, action, t), self._loop)
         try:
@@ -1362,12 +1414,22 @@ class _LocalEzTurnstile:
                 await self._reset()
             os.makedirs(self._profile_dir, exist_ok=True)
             args = list(self.CHROME_ARGS)
+            lm = _lowmem_linux_args()
+            if lm:
+                args = [a for a in args if not a.startswith("--js-flags=")] + lm + [
+                    "--js-flags=--max-old-space-size=128 --max-semi-space-size=8",
+                ]
             if self.hidden:
                 args.extend(self.HIDDEN_ARGS)
             if self.hidden:
                 self._remember_user_foreground()
+            exe = ""
+            try:
+                exe = _find_chrome_exe()
+            except Exception:  # noqa: BLE001
+                exe = _find_bundled_chrome_exe()
             self._browser = await uc.start(
-                browser_executable_path=_find_chrome_exe(),
+                browser_executable_path=(exe or None),
                 headless=self.headless,
                 user_data_dir=self._profile_dir,
                 browser_args=args,
@@ -1529,6 +1591,8 @@ class _LocalEzTurnstile:
         deadline = started + timeout
         last_click = 0.0
         clicks = 0
+        trace: dict = {"clicks": [], "interactive_at": None, "samples": [], "err": ""}
+        self.last_diag = trace
         while time.time() < deadline:
             if STOP.is_set():
                 raise _Stopped("Đã dừng")
@@ -1537,8 +1601,11 @@ class _LocalEzTurnstile:
                 st = json.loads(raw) if raw else {}
             except Exception:
                 st = {}
+            if st.get("interactive") and trace["interactive_at"] is None:
+                trace["interactive_at"] = round(time.time() - started, 1)
             if st.get("error"):
                 err = str(st["error"])
+                trace["err"] = err
                 desc = {
                     "110100": "sitekey không hợp lệ",
                     "110110": "sitekey không tồn tại",
@@ -1549,10 +1616,13 @@ class _LocalEzTurnstile:
                 }.get(err, "")
                 raise RuntimeError(f"Turnstile lỗi {err}{(' — ' + desc) if desc else ''}")
             if st.get("token"):
+                trace["token_at"] = round(time.time() - started, 1)
                 return str(st["token"])
             now = time.time()
-            # Widget thường tự pass sau ~3s; chỉ click nếu Turnstile đòi tương tác hoặc treo lâu
-            if (st.get("interactive") or (now - started) > 4.5) and clicks < 5 and now - last_click > 4.0:
+            # Chi click khi widget bao can tuong tac (before-interactive-callback).
+            # Render 0.15 CPU load widget rat cham: click sang som / click lap lai trong
+            # luc dang verify se lam challenge chay lai tu dau -> khong bao gio xong.
+            if st.get("interactive") and clicks < 4 and (clicks == 0 or now - last_click > 25.0):
                 rects = []
                 try:
                     rr = await self._ev(page, rect_js)
@@ -1575,7 +1645,13 @@ class _LocalEzTurnstile:
                     pass
                 clicks += 1
                 last_click = now
+                trace["clicks"].append(round(now - started, 1))
+            if len(trace["samples"]) < 14 and (not trace["samples"] or now - trace["samples"][-1][0] > 5.0):
+                trace["samples"].append(
+                    [round(now - started, 1), bool(st.get("interactive")), str(st.get("error") or "")[:40]]
+                )
             await asyncio.sleep(0.3)
+        trace["timeout_s"] = round(float(timeout), 1)
         raise TimeoutError(f"Turnstile không có token sau {timeout:.0f}s")
 
     def close(self):
@@ -1927,29 +2003,9 @@ class _PatchrightTurnstile:
                 "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
                 "--disable-renderer-backgrounding", "--disable-features=CalculateNativeWinOcclusion",
             ]
-            # Render free chi 512MB/0.15 CPU: Chrome headful (browser+renderer+gpu+utility) ~360MB
-            # cong Python ~150MB -> vuot memory.max, instance bi restart giua luc giai.
-            # (--single-process lam crash browser luc new_page -> khong dung.)
-            # Gop GPU/network service vao browser, gioi han heap V8, giam feature nen.
-            if (os.getenv("TIK_TURNSTILE_LOWMEM") or "1").strip().lower() not in ("0", "false", "no", "off"):
-                args += [
-                    "--in-process-gpu",
-                    "--enable-features=NetworkServiceInProcess",
-                    "--renderer-process-limit=1",
-                    "--process-per-site",
-                    # tat site isolation: iframe challenges.cloudflare.com + frame about:blank
-                    # moi thu sinh 1 renderer ~150MB -> gop chung 1 renderer
-                    "--disable-site-isolation-trials",
-                    "--disable-features=IsolateOrigins,site-per-process,SpareRendererForSitePerProcess,Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,GeometryOnlyCaptureOnRender,InterestFeedContentSuggestions,AutofillServerCommunication,CalculateNativeWinOcclusion",
-                    # low-end device mode: cache nho, 16-bit color, giam RAM renderer tren may 512MB
-                    "--enable-low-end-device-mode",
-                    "--js-flags=--max-old-space-size=128 --max-semi-space-size=8",
-                    "--disable-component-extensions-with-background-pages",
-                    "--disable-client-side-phishing-detection",
-                    "--disable-sync",
-                    "--disable-default-apps",
-                    "--metrics-recording-only",
-                ]
+            args += _lowmem_linux_args()
+            if _lowmem_on():
+                args += ["--js-flags=--max-old-space-size=128 --max-semi-space-size=8"]
         if self.hidden:
             args += ["--window-position=-32000,-32000", "--window-size=1280,900"]
         launch_kw: dict = {"headless": self.headless, "args": args}
@@ -2155,6 +2211,15 @@ class TurnstileSolver:
             return "ez-service"
         if _camoufox_available():
             return "camoufox"
+        # Linux lowmem (Render free 512MB): nodriver khong co tien trinh node driver (~110MB)
+        # nhu patchright -> chiu duoc memory.max lau hon, du thoi gian giai tren 0.15 CPU.
+        if os.name != "nt" and _lowmem_on():
+            try:
+                import nodriver  # noqa: F401
+
+                return "ez-local"
+            except Exception:  # noqa: BLE001
+                pass
         if _patchright_available():
             return "patchright"
         return "ez-local"

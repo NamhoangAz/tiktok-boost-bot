@@ -198,11 +198,16 @@ def _make_solver():
     """Turnstile solver dùng chung cho mọi Endpoint (auto: CapMonster -> EzSolver -> Chrome/Camoufox)."""
     mode = (os.getenv("TIK_TURNSTILE") or "auto").strip().lower() or "auto"
     _SOLVER_ATTEMPTS.clear()
+    _tmo = (os.getenv("TIK_TURNSTILE_TIMEOUT") or "").strip()
+    # Render free 0.15 CPU: giai Turnstile cham gap ~10 lan so voi may local -> mac dinh 60s
+    # khong du; chi nang default khi operator khong dat TIK_TURNSTILE_TIMEOUT.
+    if not _tmo and os.name != "nt" and tik_core._lowmem_on():
+        _tmo = "240"
     try:
         kw = dict(
             capmonster_key=(os.getenv("CAPMONSTER_API_KEY") or "").strip(),
             ezsolver_url=(os.getenv("EZSOLVER_URL") or "").strip(),
-            timeout=float(os.getenv("TIK_TURNSTILE_TIMEOUT") or "60"),
+            timeout=float(_tmo or "60"),
             headless=_solver_headless(),
             # Linux có DISPLAY (kể cả Xvfb ảo) thì để cửa sổ trên màn hình ảo, không đẩy ra -32000
             hidden=(os.getenv("TIK_TURNSTILE_SHOW") or "").strip().lower() not in ("1", "true", "yes", "on")
@@ -224,6 +229,17 @@ def _make_solver():
         except Exception as e2:  # noqa: BLE001
             _SOLVER_ATTEMPTS.append(f"auto: {type(e2).__name__}: {e2}")
             return tik_core.TurnstileSolver(mode="off")
+
+
+def _solver_diag(sol) -> dict | None:
+    """last_diag từ backend đang chạy: patchright (_gh) hoặc nodriver (_local)."""
+    if sol is None:
+        return None
+    for attr in ("_gh", "_local"):
+        d = getattr(getattr(sol, attr, None), "last_diag", None)
+        if d:
+            return d
+    return getattr(sol, "last_diag", None)
 
 
 _BG_SOLVE: dict = {"state": "idle", "test": None}
@@ -260,14 +276,14 @@ def _bg_solve_start(sk: str, su: str, to: float) -> dict:
                 "token_len": len(tok or ""),
                 "token_prefix": (tok or "")[:10],
                 "backend": sol.backend,
-                "diag": getattr(getattr(sol, "_gh", None), "last_diag", None),
+                "diag": _solver_diag(sol),
             }
         except Exception as e:  # noqa: BLE001
             test = {
                 "ok": False,
                 "ms": int((time.time() - t0) * 1000),
                 "error": f"{type(e).__name__}: {e}"[:2500],
-                "diag": getattr(getattr(sol, "_gh", None), "last_diag", None) if sol is not None else None,
+                "diag": _solver_diag(sol),
             }
         with _BG_SOLVE_LOCK:
             _BG_SOLVE["state"] = "done" if test.get("ok") else "failed"
@@ -461,7 +477,7 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
         except Exception as e:  # noqa: BLE001
             info["browser_probe"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
 
-    info["code_ver"] = "dcee873+lowend"
+    info["code_ver"] = "nodriver+lowmem"
     info["bg_solve"] = _bg_solve_snapshot()
     if solve_sk and info.get("enabled") and bg:
         info["bg_solve"] = _bg_solve_start(solve_sk, solve_su, solve_to)
@@ -479,13 +495,13 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
                 "token_len": len(tok or ""),
                 "token_prefix": (tok or "")[:10],
                 "backend": sol.backend,
-                "diag": getattr(getattr(sol, "_gh", None), "last_diag", None),
+                "diag": _solver_diag(sol),
             }
         except Exception as e:  # noqa: BLE001
             info["solve_test"] = {
                 "ok": False,
                 "error": f"{type(e).__name__}: {e}"[:2500],
-                "diag": getattr(getattr(sol, "_gh", None), "last_diag", None) if sol is not None else None,
+                "diag": _solver_diag(sol),
             }
     return info
 
