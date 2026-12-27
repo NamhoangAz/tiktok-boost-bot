@@ -314,6 +314,25 @@ def _tls_probe(port: int, host: str, to: float = 8.0) -> dict:
     return out
 
 
+def _tcp_probe(port: int, host: str, dport: int, to: float = 6.0) -> dict:
+    """SOCKS5 CONNECT toi host:dport, chi do buoc TCP (khong TLS)."""
+    import socks
+
+    t0 = time.time()
+    try:
+        s = socks.socksocket()
+        s.set_proxy(socks.SOCKS5, "127.0.0.1", port, rdns=True)
+        s.settimeout(to)
+        s.connect((host, dport))
+        try:
+            s.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return {"ok": True, "ms": int((time.time() - t0) * 1000)}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "ms": int((time.time() - t0) * 1000), "e": f"{type(e).__name__}:{str(e)[:60]}"}
+
+
 def _wg_metrics() -> dict:
     """Doc /metrics cua wireproxy (-i 127.0.0.1:<port+1>): handshake + tx/rx bytes."""
     import urllib.request
@@ -566,6 +585,14 @@ def warp_info(ensure: bool = False, check_url: str = "") -> dict:
             except Exception as e:  # noqa: BLE001
                 info["dns"] = f"{type(e).__name__}: {e}"
             info["tls"] = {h: _tls_probe(port, h) for h in ("tikfollowers.com", "discord.com", "www.cloudflare.com")}
+            info["tcp"] = {
+                "tik:80": _tcp_probe(port, "tikfollowers.com", 80),
+                "tik:443": _tcp_probe(port, "tikfollowers.com", 443),
+                "104.21.36.168:443": _tcp_probe(port, "104.21.36.168", 443),
+                "172.67.197.152:443": _tcp_probe(port, "172.67.197.152", 443),
+                "discord:443": _tcp_probe(port, "discord.com", 443),
+                "www.cloudflare.com:443": _tcp_probe(port, "www.cloudflare.com", 443),
+            }
     if not running and _STATE.get("last_diag"):
         info["last_diag"] = _STATE["last_diag"]
     lp = _STATE.get("log_path") or ""
