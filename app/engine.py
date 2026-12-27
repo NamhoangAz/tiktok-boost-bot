@@ -397,6 +397,29 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
             sysinfo["mem_stat_mb"] = {k: round(int(_st.get(k, "0")) / 1048576.0, 1) for k in ("anon", "file", "slab", "shmem")}
         except Exception:
             pass
+        try:
+            _plist = []
+            for _pid in os.listdir("/proc"):
+                if not _pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{_pid}/status", encoding="utf-8") as _f:
+                        _txt = _f.read()
+                    _nm = ""
+                    _rss = 0
+                    for _ln in _txt.splitlines():
+                        if _ln.startswith("Name:"):
+                            _nm = _ln.split(":", 1)[1].strip()
+                        elif _ln.startswith("VmRSS:"):
+                            _rss = int(_ln.split()[1]) // 1024
+                    if _rss > 0:
+                        _plist.append((_rss, int(_pid), _nm))
+                except Exception:
+                    pass
+            _plist.sort(reverse=True)
+            sysinfo["procs"] = [f"{nm}:{rss}MB:{pid}" for rss, pid, nm in _plist[:12]]
+        except Exception:
+            pass
         info["sys"] = sysinfo
     except Exception as e:  # noqa: BLE001
         info["sys"] = {"error": f"{type(e).__name__}: {e}"}
