@@ -413,11 +413,21 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
                         elif _ln.startswith("VmRSS:"):
                             _rss = int(_ln.split()[1]) // 1024
                     if _rss > 0:
-                        _plist.append((_rss, int(_pid), _nm))
+                        _typ = ""
+                        try:
+                            with open(f"/proc/{_pid}/cmdline", "rb") as _fc:
+                                _cl = _fc.read().decode("utf-8", "replace")
+                            for _tok in _cl.split("\x00"):
+                                if _tok.startswith("--type="):
+                                    _typ = _tok[7:][:10]
+                                    break
+                        except Exception:
+                            pass
+                        _plist.append((_rss, int(_pid), f"{_nm}{('[' + _typ + ']') if _typ else ''}"))
                 except Exception:
                     pass
             _plist.sort(reverse=True)
-            sysinfo["procs"] = [f"{nm}:{rss}MB:{pid}" for rss, pid, nm in _plist[:12]]
+            sysinfo["procs"] = [f"{nm}:{rss}MB:{pid}" for rss, pid, nm in _plist[:14]]
         except Exception:
             pass
         info["sys"] = sysinfo
