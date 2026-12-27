@@ -63,6 +63,28 @@ def proxy_url() -> str:
     return f"socks5://127.0.0.1:{warp_port()}"
 
 
+def local_port() -> int:
+    """Cong HTTP proxy noi bo (resolve A-only) ma Chrome dung lam --proxy-server."""
+    return warp_port() + 2
+
+
+def localproxy_url() -> str:
+    return f"http://127.0.0.1:{local_port()}"
+
+
+# Endpoint WARP du phong: handshake that bai o endpoint dau thi xoay sang cai ke tiep.
+_WARP_ENDPOINTS = [
+    "162.159.192.1:2408",
+    "162.159.193.1:2408",
+    "162.159.195.1:2408",
+    "162.159.204.1:2408",
+    "188.114.96.1:2408",
+    "188.114.97.1:2408",
+    "188.114.98.1:2408",
+    "188.114.99.1:2408",
+]
+
+
 def _bin(name: str) -> str:
     return os.path.join(BIN_DIR, name)
 
@@ -168,7 +190,7 @@ def _resolve_endpoint(ep: str) -> str:
         return ep
 
 
-def _write_wireproxy_conf(wdir: str, prof: dict) -> str:
+def _write_wireproxy_conf(wdir: str, prof: dict, endpoint: str = "") -> str:
     addr = ""
     for a in prof.get("addresses") or []:
         if ":" not in a or "." in a:  # uu tien IPv4
@@ -176,7 +198,7 @@ def _write_wireproxy_conf(wdir: str, prof: dict) -> str:
             break
     if not addr and prof.get("addresses"):
         addr = prof["addresses"][0]
-    ep = _resolve_endpoint(prof.get("endpoint", ""))
+    ep = (endpoint or "").strip() or _resolve_endpoint(prof.get("endpoint", ""))
     # DNS mode:
     #  - "tunnel" (default): DNS = 1.1.1.1 -> wireproxy tu resolve hostname dich qua tunnel
     #  - "system": bo DNS -> SystemDNS, Go resolver cua host (Render DNS) resolve
@@ -433,48 +455,71 @@ def _start_locked() -> str:
     if not prof.get("private_key") or not prof.get("public_key") or not prof.get("endpoint"):
         _STATE["error"] = "profile thieu PrivateKey/PublicKey/Endpoint"
         return ""
-    conf = _write_wireproxy_conf(wdir, prof)
+    prof_ep = _resolve_endpoint(prof.get("endpoint", ""))
+    cands: list[str] = []
+    for ep in [prof_ep] + _WARP_ENDPOINTS:
+        ep = (ep or "").strip()
+        if ep and ep not in cands:
+            cands.append(ep)
 
     port = warp_port()
-    _stop_proc()
     log_path = os.path.join(wdir, "wireproxy.log")
     _STATE["log_path"] = log_path
-    try:
-        lf = open(log_path, "wb")
-    except Exception:  # noqa: BLE001
-        lf = subprocess.DEVNULL  # type: ignore[assignment]
-    try:
-        proc = subprocess.Popen(
-            [wpx, "-c", conf, "-i", f"127.0.0.1:{port + 1}"],
-            cwd=wdir,
-            env=_env(),
-            stdout=lf,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    except Exception as e:  # noqa: BLE001
-        _STATE["error"] = f"wireproxy spawn: {type(e).__name__}: {e}"
-        return ""
-    finally:
-        try:
-            if lf is not subprocess.DEVNULL:
-                lf.close()  # type: ignore[union-attr]
-        except Exception:  # noqa: BLE001
-            pass
-    _STATE["proc"] = proc
-
-    deadline = time.time() + 25.0
     tr: dict = {}
     err = ""
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            err = f"wireproxy exited rc={proc.returncode}: {_log_tail(log_path, 200)}"
+    last_diag: dict = {}
+    for ep in cands[:6]:
+        conf = _write_wireproxy_conf(wdir, prof, endpoint=ep)
+        _stop_proc()
+        try:
+            lf = open(log_path, "wb")
+        except Exception:  # noqa: BLE001
+            lf = subprocess.DEVNULL  # type: ignore[assignment]
+        try:
+            proc = subprocess.Popen(
+                [wpx, "-c", conf, "-i", f"127.0.0.1:{port + 1}"],
+                cwd=wdir,
+                env=_env(),
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as e:  # noqa: BLE001
+            err = f"wireproxy spawn: {type(e).__name__}: {e}"
             break
-        if _port_open(port):
-            # Uu tien IP literal (khong phu thuoc DNS): tunnel song la thay warp=on
+        finally:
             try:
-                txt = _socks_probe(port, "https://1.1.1.1/cdn-cgi/trace", timeout=7.0)
+                if lf is not subprocess.DEVNULL:
+                    lf.close()  # type: ignore[union-attr]
+            except Exception:  # noqa: BLE001
+                pass
+        _STATE["proc"] = proc
+
+        # 1) Cho handshake (metrics last_handshake_time_sec != 0) toi da ~4.5s
+        hs_ok = False
+        dl = time.time() + 4.5
+        while time.time() < dl:
+            if proc.poll() is not None:
+                err = f"wireproxy exited rc={proc.returncode}: {_log_tail(log_path, 200)}"
+                break
+            m = _wg_metrics()
+            if str(m.get("last_handshake_time_sec", "0")) not in ("", "0"):
+                hs_ok = True
+                break
+            time.sleep(0.4)
+        if not hs_ok:
+            last_diag = {"endpoint": ep, "metrics": _wg_metrics(), "log": _log_tail(log_path, 500)}
+            err = err or f"no handshake @ {ep}"
+            _stop_proc()
+            continue
+
+        # 2) Da co handshake -> thu trace qua IP literal 1.1.1.1 (khong can DNS)
+        tr = {}
+        dl2 = time.time() + 6.0
+        while time.time() < dl2:
+            try:
+                txt = _socks_probe(port, "https://1.1.1.1/cdn-cgi/trace", timeout=5.0)
                 t2 = dict(ln.split("=", 1) for ln in txt.splitlines() if "=" in ln)
                 if t2.get("warp") == "on" and t2.get("ip"):
                     tr = t2
@@ -482,25 +527,36 @@ def _start_locked() -> str:
                 err = f"1.1.1.1 trace chua qua WARP: {t2}"
             except Exception as e:  # noqa: BLE001
                 err = f"{type(e).__name__}: {str(e)[:120]}"
-        time.sleep(0.8)
+            time.sleep(0.5)
+        if tr.get("warp") == "on" and tr.get("ip"):
+            _STATE["endpoint"] = ep
+            break
+        last_diag = {"endpoint": ep, "metrics": _wg_metrics(), "log": _log_tail(log_path, 500)}
+        _stop_proc()
+
     if tr.get("warp") != "on" or not tr.get("ip"):
-        _STATE["error"] = err or f"WARP khong len sau 25s; log: {_log_tail(log_path, 240)}"
+        _STATE["error"] = err or f"WARP khong len; log: {_log_tail(log_path, 240)}"
         # Luu metrics + log truoc khi kill de /diag thay handshake co len khong
         try:
-            _STATE["last_diag"] = {
-                "metrics": _wg_metrics(),
-                "log": _log_tail(log_path, 1200),
-            }
+            _STATE["last_diag"] = last_diag or {"metrics": _wg_metrics(), "log": _log_tail(log_path, 1200)}
         except Exception:  # noqa: BLE001
             pass
         _stop_proc()
         return ""
     _STATE["error"] = ""
+    # 3) HTTP proxy noi bo (resolve A-only -> SOCKS5 wireproxy bang IP literal)
+    try:
+        from . import localproxy as _lp
+
+        if _lp.start(local_port(), port):
+            return localproxy_url()
+    except Exception as e:  # noqa: BLE001
+        _STATE["lp_error"] = f"{type(e).__name__}: {str(e)[:120]}"
     return proxy_url()
 
 
 def ensure_warp() -> str:
-    """Tra proxy url (socks5://127.0.0.1:port) neu WARP song; '' neu khong bat/tat/loi."""
+    """Tra proxy url cho Chrome (http://127.0.0.1:<port+2>, fallback socks5://...) neu WARP song; '' neu khong bat/tat/loi."""
     if not warp_enabled():
         return ""
     with _LOCK:
@@ -534,7 +590,15 @@ def warp_info(ensure: bool = False, check_url: str = "") -> dict:
         "running": running,
         "error": _STATE.get("error") or "",
         "dns_mode": (os.getenv("TIK_WARP_DNS") or "tunnel").strip().lower(),
+        "endpoint": _STATE.get("endpoint") or "",
     }
+    if ensure:
+        try:
+            from . import localproxy as _lp
+
+            info["lp"] = _lp.stats()
+        except Exception:  # noqa: BLE001
+            pass
     if ensure:
         try:
             with open("/etc/resolv.conf", encoding="utf-8", errors="replace") as _f:
@@ -558,7 +622,25 @@ def warp_info(ensure: bool = False, check_url: str = "") -> dict:
         except Exception as e:  # noqa: BLE001
             info["via_error"] = f"{type(e).__name__}: {str(e)[:120]}"
         if check_url and check_url.startswith("http"):
-            # Thu tai dung URL dich qua cung socks5 (so sanh voi Chrome)
+            # 1) qua localproxy (duong Chrome THUC SU dung: resolve A-only -> SOCKS IP literal)
+            t0 = time.time()
+            try:
+                import requests as _rq
+
+                _ls = _rq.Session()
+                _ls.trust_env = False
+                _lpx = localproxy_url()
+                _ls.proxies = {"http": _lpx, "https": _lpx}
+                _lr = _ls.get(check_url, timeout=12.0)
+                info["lp_check"] = {
+                    "ok": _lr.status_code < 400,
+                    "status": _lr.status_code,
+                    "len": len(_lr.text),
+                    "ms": int((time.time() - t0) * 1000),
+                }
+            except Exception as e:  # noqa: BLE001
+                info["lp_check"] = {"ok": False, "ms": int((time.time() - t0) * 1000), "error": f"{type(e).__name__}: {str(e)[:140]}"}
+            # 2) qua socks5 truc tiep (wireproxy tu resolve hostname - duong cu, bi treo voi AAAA)
             t0 = time.time()
             try:
                 body = _socks_probe(port, check_url, timeout=14.0)
