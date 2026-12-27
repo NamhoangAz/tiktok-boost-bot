@@ -486,6 +486,28 @@ def warp_info(ensure: bool = False, check_url: str = "") -> dict:
             except Exception as e:  # noqa: BLE001
                 chk = {"ok": False, "ms": int((time.time() - t0) * 1000), "error": f"{type(e).__name__}: {str(e)[:140]}"}
             info["check"] = chk
+        if ensure:
+            # Pham vi tunnel: dich CF-proxied/khac + DNS host thay gi
+            tg: dict = {}
+            for u in (
+                "https://www.cloudflare.com/cdn-cgi/trace",
+                "https://tikfollowers.com/robots.txt",
+                "http://104.21.36.168/",
+                "http://172.67.197.152/",
+                "https://example.com/",
+                "https://discord.com/",
+            ):
+                t0 = time.time()
+                try:
+                    b = _socks_probe(port, u, timeout=6.0)
+                    tg[u] = {"ok": True, "len": len(b), "ms": int((time.time() - t0) * 1000)}
+                except Exception as e:  # noqa: BLE001
+                    tg[u] = {"ok": False, "ms": int((time.time() - t0) * 1000), "e": f"{type(e).__name__}:{str(e)[-60:]}"}
+            info["targets"] = tg
+            try:
+                info["dns"] = sorted({ai[4][0] for ai in socket.getaddrinfo("tikfollowers.com", 443, type=socket.SOCK_STREAM)})
+            except Exception as e:  # noqa: BLE001
+                info["dns"] = f"{type(e).__name__}: {e}"
     if not running and _STATE.get("last_diag"):
         info["last_diag"] = _STATE["last_diag"]
     lp = _STATE.get("log_path") or ""
