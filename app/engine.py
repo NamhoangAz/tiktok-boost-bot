@@ -152,7 +152,7 @@ def ensure_virtual_display() -> str:
             logf = subprocess.DEVNULL
         try:
             _XVFB_PROC = subprocess.Popen(
-                [xvfb, disp, "-screen", "0", "800x600x24", "-ac", "-nolisten", "tcp"],
+                [xvfb, disp, "-screen", "0", "1366x768x24", "-ac", "-nolisten", "tcp"],
                 stdout=logf,
                 stderr=logf,
                 start_new_session=True,
@@ -178,6 +178,42 @@ def ensure_virtual_display() -> str:
         # Xvfb chết -> thử display kế tiếp
     os.environ.pop("DISPLAY", None)
     return ""
+
+
+def ensure_timezone() -> str:
+    """Linux container (Render) mac dinh TZ=UTC — lech voi IP US -> tin hieu bot (TimeZone vs IP).
+
+    Hoi geo IP (ipinfo/ipapi, timeout 3s) de dat TZ theo vung cua egress IP; loi thi giu nguyen.
+    """
+    if os.name == "nt":
+        return os.getenv("TZ") or ""
+    cur = (os.getenv("TZ") or "").strip()
+    if cur:
+        return cur
+    tz = ""
+    try:
+        import json
+        import urllib.request
+
+        for url in ("https://ipinfo.io/json", "https://ipapi.co/json/"):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "curl/8.5.0"})
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+                tz = str(data.get("timezone") or "").strip()
+                if tz:
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+    except Exception:  # noqa: BLE001
+        tz = ""
+    if tz:
+        os.environ["TZ"] = tz
+        try:
+            time.tzset()
+        except Exception:  # noqa: BLE001
+            pass
+    return tz
 
 
 def _solver_headless() -> bool:
@@ -484,7 +520,7 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
         except Exception as e:  # noqa: BLE001
             info["browser_probe"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
 
-    info["code_ver"] = "nd+retry24"
+    info["code_ver"] = "nd+swiftshader"
     info["bg_solve"] = _bg_solve_snapshot()
     if solve_sk and info.get("enabled") and bg:
         info["bg_solve"] = _bg_solve_start(solve_sk, solve_su, solve_to)

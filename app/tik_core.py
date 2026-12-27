@@ -930,6 +930,9 @@ def _lowmem_linux_args() -> list[str]:
         "--disable-site-isolation-trials",
         "--disable-features=IsolateOrigins,site-per-process,SpareRendererForSitePerProcess,Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,GeometryOnlyCaptureOnRender,InterestFeedContentSuggestions,AutofillServerCommunication,CalculateNativeWinOcclusion",
         "--enable-low-end-device-mode",
+        # Render khong co driver GL: thieu flag nay WebGL renderer = "" (tin hieu bot manh -> 600010)
+        "--enable-unsafe-swiftshader",
+        "--window-size=1280,720",
         "--disable-component-extensions-with-background-pages",
         "--disable-client-side-phishing-detection",
         "--disable-sync",

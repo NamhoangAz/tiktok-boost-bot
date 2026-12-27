@@ -5,7 +5,7 @@ import sys
 import time
 
 from . import config
-from .engine import BoostEngine, ensure_virtual_display
+from .engine import BoostEngine, ensure_timezone, ensure_virtual_display
 from .store import Store
 
 
@@ -19,6 +19,9 @@ def main() -> int:
     disp = ensure_virtual_display()
     if disp:
         print(f"[main] màn hình ảo Xvfb DISPLAY={disp} (Chrome headful cho Turnstile)", flush=True)
+    tz = ensure_timezone()
+    if tz:
+        print(f"[main] TZ={tz} theo geo IP (dong bo timezone voi egress IP)", flush=True)
     store = Store()
     engine = BoostEngine(store)
 
