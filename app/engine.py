@@ -133,6 +133,31 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "") -> di
     except Exception as e:  # noqa: BLE001
         info["playwright_cache"] = {"error": f"{type(e).__name__}: {e}"}
 
+    try:
+        import shutil as _sh
+
+        sysinfo = {
+            "euid": os.geteuid() if hasattr(os, "geteuid") else None,
+            "home": os.path.expanduser("~"),
+            "cwd": os.getcwd(),
+            "xvfb": _sh.which("Xvfb") or "",
+            "xvfb_run": _sh.which("xvfb-run") or "",
+            "apt_get": _sh.which("apt-get") or "",
+            "dpkg": _sh.which("dpkg") or "",
+            "sudo": _sh.which("sudo") or "",
+            "usr_bin_writable": os.access("/usr/bin", os.W_OK),
+            "project_writable": os.access(os.getcwd(), os.W_OK),
+            "os_release": "",
+        }
+        try:
+            with open("/etc/os-release", encoding="utf-8") as _f:
+                sysinfo["os_release"] = _f.read()[:300]
+        except Exception:
+            pass
+        info["sys"] = sysinfo
+    except Exception as e:  # noqa: BLE001
+        info["sys"] = {"error": f"{type(e).__name__}: {e}"}
+
     if probe and info.get("patchright_available"):
         try:
             from patchright.sync_api import sync_playwright
