@@ -486,7 +486,7 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
             # WARP egress: chi ensure khi probe=1 (tranh spawn trong poll thuong)
             from . import warp as _warp
 
-            sysinfo["warp"] = _warp.warp_info(ensure=bool(probe))
+            sysinfo["warp"] = _warp.warp_info(ensure=bool(probe), check_url=(solve_su if probe else ""))
         except Exception as _we:  # noqa: BLE001
             sysinfo["warp"] = {"error": f"{type(_we).__name__}: {_we}"[:160]}
         for _cg in (
@@ -572,7 +572,7 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
         except Exception as e:  # noqa: BLE001
             info["browser_probe"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
 
-    info["code_ver"] = "nd+warp2"
+    info["code_ver"] = "nd+warp3"
     info["bg_solve"] = _bg_live_diag(_bg_solve_snapshot())
     if solve_sk and info.get("enabled") and bg:
         info["bg_solve"] = _bg_solve_start(solve_sk, solve_su, solve_to)

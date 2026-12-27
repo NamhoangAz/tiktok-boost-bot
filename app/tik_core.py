@@ -1582,7 +1582,15 @@ class _LocalEzTurnstile:
             await asyncio.sleep(0.15)
         if not href.startswith(origin):
             lane.origin = ""
-            raise RuntimeError(f"Chrome chưa mở được {origin} (đang ở {href[:80]})")
+            detail = ""
+            try:
+                detail = str(
+                    await self._ev(lane.page, "String((document.body && document.body.innerText) || '').slice(0,160)")
+                    or ""
+                )
+            except Exception:  # noqa: BLE001
+                detail = ""
+            raise RuntimeError(f"Chrome chưa mở được {origin} (đang ở {href[:80]}) {detail}".strip())
         lane.origin = origin
         await asyncio.sleep(0.2)
 

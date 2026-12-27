@@ -447,10 +447,11 @@ def ensure_warp() -> str:
         return _STATE["proxy"]
 
 
-def warp_info(ensure: bool = False) -> dict:
+def warp_info(ensure: bool = False, check_url: str = "") -> dict:
     """Trang thai WARP cho /diag (khong spawn tru khi ensure=True)."""
     if ensure and warp_enabled():
         ensure_warp()
+    chk: dict = {}
     proc = _STATE.get("proc")
     running = bool(proc is not None and proc.poll() is None)
     info: dict = {
@@ -476,6 +477,15 @@ def warp_info(ensure: bool = False) -> dict:
             info["via"] = _trace_via(port)
         except Exception as e:  # noqa: BLE001
             info["via_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+        if check_url and check_url.startswith("http"):
+            # Thu tai dung URL dich qua cung socks5 (so sanh voi Chrome)
+            t0 = time.time()
+            try:
+                body = _socks_probe(port, check_url, timeout=14.0)
+                chk = {"ok": True, "len": len(body), "ms": int((time.time() - t0) * 1000)}
+            except Exception as e:  # noqa: BLE001
+                chk = {"ok": False, "ms": int((time.time() - t0) * 1000), "error": f"{type(e).__name__}: {str(e)[:140]}"}
+            info["check"] = chk
     if not running and _STATE.get("last_diag"):
         info["last_diag"] = _STATE["last_diag"]
     lp = _STATE.get("log_path") or ""
