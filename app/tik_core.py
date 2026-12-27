@@ -1639,7 +1639,7 @@ class _LocalEzTurnstile:
         await self._ev(page, inject)
 
         # Cho su kien Turnstile qua 1 promise duy nhat thay vi poll CDP moi 0.5s:
-        # it evaluate -> bot nho heap tren Render, va bat after-interactive ngay khi callback chay.
+        # it evaluate -> bot nho heap tren Render, va bat before-interactive ngay khi callback chay.
         wait_js = """
         new Promise((resolve) => {
             if (window._tsQ && window._tsQ.length) {
@@ -1657,17 +1657,18 @@ class _LocalEzTurnstile:
         rect_js = """
         JSON.stringify((() => {
             const out = [];
+            const add = (el) => {
+                const r = el.getBoundingClientRect();
+                if (r.width > 60 && r.height > 20) out.push({x:r.x, y:r.y, w:r.width, h:r.height});
+            };
             const walk = (root) => {
                 if (!root || !root.querySelectorAll) return;
+                for (const el of root.querySelectorAll('iframe')) add(el);
                 for (const el of root.querySelectorAll('*')) {
-                    if (el.tagName === 'IFRAME') {
-                        const r = el.getBoundingClientRect();
-                        if (r.width > 40 && r.height > 20) out.push({x:r.x, y:r.y, w:r.width, h:r.height});
-                    }
                     if (el.shadowRoot) walk(el.shadowRoot);
                 }
             };
-            walk(document.getElementById('_ts_box'));
+            walk(document.body || document.documentElement);
             return out;
         })())
         """
@@ -1736,26 +1737,37 @@ class _LocalEzTurnstile:
         except Exception:  # noqa: BLE001
             trace["fp"] = None
 
-        async def _human_click(r: dict) -> list:
-            cx = float(r["x"]) + min(28.0, max(14.0, float(r["w"]) * 0.15))
-            cy = float(r["y"]) + float(r["h"]) / 2.0
-            trace["click_x"] = round(cx, 1)
-            trace["click_y"] = round(cy, 1)
+        async def _human_click(r: dict, rects: list) -> list:
+            trace["rects"] = rects[:4]
             trace["click_rect"] = [
                 round(float(r["x"]), 1),
                 round(float(r["y"]), 1),
                 round(float(r["w"]), 1),
                 round(float(r["h"]), 1),
             ]
-            # Duong chuot kieu nguoi: diem xuat phat ngau nhien, bezier bac 2,
-            # 12-16 buoc co jitter, delay tung buoc, dung lai roi moi click.
+            cx = float(r["x"]) + min(28.0, max(14.0, float(r["w"]) * 0.15))
+            cy = float(r["y"]) + float(r["h"]) / 2.0
+            trace["click_x"] = round(cx, 1)
+            trace["click_y"] = round(cy, 1)
+            # Cua so phai co focus truoc khi click (Xvfb khong co WM: click vao cua so
+            # chua focus co the bi tieu lam thao tac activate).
+            try:
+                await page.bring_to_front()
+            except Exception:  # noqa: BLE001
+                pass
+            # Dua chuot lang vong tren trang (diem xuat phat ngau nhien) roi moi toi checkbox:
+            # duong bezier bac 2, 12-16 buoc co jitter, delay tung buoc, dung lai roi click.
             sx = max(4.0, cx - random.uniform(80.0, 170.0))
             sy = min(700.0, max(4.0, cy + random.uniform(16.0, 70.0)))
+            wx = max(4.0, sx - random.uniform(60.0, 140.0))
+            wy = min(700.0, max(4.0, sy + random.uniform(-40.0, 40.0)))
+            await page.mouse_move(wx, wy)
+            await asyncio.sleep(random.uniform(0.08, 0.2))
+            await page.mouse_move(sx, sy)
+            await asyncio.sleep(random.uniform(0.06, 0.14))
             mx = (sx + cx) / 2.0 + random.uniform(-14.0, 14.0)
             my = (sy + cy) / 2.0 + random.uniform(-22.0, 22.0)
             steps = random.randint(12, 16)
-            await page.mouse_move(sx, sy)
-            await asyncio.sleep(random.uniform(0.06, 0.14))
             for si in range(1, steps + 1):
                 t = si / float(steps)
                 bx = (1 - t) ** 2 * sx + 2 * (1 - t) * t * mx + t ** 2 * cx
@@ -1767,7 +1779,7 @@ class _LocalEzTurnstile:
                 await asyncio.sleep(random.uniform(0.012, 0.045))
             await asyncio.sleep(random.uniform(0.12, 0.26))
             await page.mouse_click(cx, cy)
-            return [round(sx, 1), round(sy, 1), steps]
+            return [round(wx, 1), round(wy, 1), round(sx, 1), round(sy, 1), steps]
 
         while time.time() < deadline:
             if STOP.is_set():
@@ -1793,15 +1805,13 @@ class _LocalEzTurnstile:
             if kind == "before":
                 if trace["interactive_at"] is None:
                     trace["interactive_at"] = round(now - started, 1)
-                continue
-            if kind == "after":
-                if trace["after_at"] is None:
-                    trace["after_at"] = round(now - started, 1)
                 if clicks < 1:
-                    # Phan ung nguoi: cho 0.45-1.1s roi moi di chuyen chuot toi checkbox.
+                    # before-interactive = challenge vao che do tuong tac: cho nguoi phan ung
+                    # 0.45-1.1s, tim iframe checkbox (Render 0.15 CPU co the chua kip chen DOM),
+                    # roi di chuyen chuot kieu nguoi + click.
                     await asyncio.sleep(random.uniform(0.45, 1.1))
                     rects = []
-                    for _attempt in range(4):
+                    for _attempt in range(5):
                         try:
                             rr = await self._ev(page, rect_js)
                             rects = json.loads(rr) if rr else []
@@ -1809,11 +1819,12 @@ class _LocalEzTurnstile:
                             rects = []
                         if rects:
                             break
-                        await asyncio.sleep(0.35)
-                    trace["rects"] = rects[:3]
+                        await asyncio.sleep(0.4)
                     r = None
                     for cand in rects:
-                        if float(cand.get("w", 0)) >= 120 and float(cand.get("h", 0)) >= 40:
+                        cw = float(cand.get("w", 0))
+                        ch = float(cand.get("h", 0))
+                        if 240 <= cw <= 340 and 45 <= ch <= 90:
                             r = cand
                             break
                     if r is None and rects:
@@ -1822,11 +1833,15 @@ class _LocalEzTurnstile:
                         # widget luon dat position:fixed top:12 left:12, 300x65
                         r = {"x": 12.0, "y": 12.0, "w": 300.0, "h": 65.0}
                     try:
-                        trace["mouse"] = await _human_click(r)
+                        trace["mouse"] = await _human_click(r, rects)
                     except Exception as exc:  # noqa: BLE001
                         trace["mouse"] = "ERR " + str(exc)[:80]
                     clicks += 1
                     trace["clicks"].append(round(now - started, 1))
+                continue
+            if kind == "after":
+                if trace["after_at"] is None:
+                    trace["after_at"] = round(now - started, 1)
                 continue
             if kind == "tmo":
                 if trace["tmo_at"] is None:
