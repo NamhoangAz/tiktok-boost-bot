@@ -1583,6 +1583,8 @@ class _LocalEzTurnstile:
             window._tsToken = null;
             window._tsError = null;
             window._tsInteractive = false;
+            window._tsAfter = false;
+            window._tsTimeout = false;
             try {
                 if (window._tsWidget && window.turnstile) window.turnstile.remove(window._tsWidget);
             } catch (e) {}
@@ -1599,7 +1601,9 @@ class _LocalEzTurnstile:
                         action: '__ACTION__',
                         callback: function (t) { window._tsToken = t; },
                         'error-callback': function (c) { window._tsError = String(c); },
-                        'before-interactive-callback': function () { window._tsInteractive = true; }
+                        'before-interactive-callback': function () { window._tsInteractive = true; },
+                        'after-interactive-callback': function () { window._tsAfter = true; },
+                        'timeout-callback': function () { window._tsTimeout = true; }
                     });
                 } catch (e) { window._tsError = 'EX ' + e; }
             };
@@ -1633,13 +1637,29 @@ class _LocalEzTurnstile:
             return out;
         })())
         """
-        state_js = "JSON.stringify({token: window._tsToken, error: window._tsError, interactive: !!window._tsInteractive})"
+        state_js = (
+            "JSON.stringify({token: window._tsToken, error: window._tsError,"
+            " interactive: !!window._tsInteractive, after: !!window._tsAfter,"
+            " tmo: !!window._tsTimeout, vis: document.visibilityState,"
+            " focus: document.hasFocus()})"
+        )
 
         started = time.time()
         deadline = started + timeout
         last_click = 0.0
         clicks = 0
-        trace: dict = {"clicks": [], "interactive_at": None, "samples": [], "err": ""}
+        interactive_epoch = 0.0
+        trace: dict = {
+            "clicks": [],
+            "interactive_at": None,
+            "after_at": None,
+            "tmo_at": None,
+            "samples": [],
+            "err": "",
+            "click_x": None,
+            "click_y": None,
+            "rects": [],
+        }
         self.last_diag = trace
         while time.time() < deadline:
             if STOP.is_set():
@@ -1649,8 +1669,14 @@ class _LocalEzTurnstile:
                 st = json.loads(raw) if raw else {}
             except Exception:
                 st = {}
+            now = time.time()
             if st.get("interactive") and trace["interactive_at"] is None:
-                trace["interactive_at"] = round(time.time() - started, 1)
+                trace["interactive_at"] = round(now - started, 1)
+                interactive_epoch = now
+            if st.get("after") and trace["after_at"] is None:
+                trace["after_at"] = round(now - started, 1)
+            if st.get("tmo") and trace["tmo_at"] is None:
+                trace["tmo_at"] = round(now - started, 1)
             if st.get("error"):
                 err = str(st["error"])
                 trace["err"] = err
@@ -1661,44 +1687,59 @@ class _LocalEzTurnstile:
                     "110600": "challenge hết hạn",
                     "110620": "interaction hết hạn",
                     "200500": "iframe Turnstile không tải được",
+                    "600010": "challenge quá thời gian",
                 }.get(err, "")
                 raise RuntimeError(f"Turnstile lỗi {err}{(' — ' + desc) if desc else ''}")
             if st.get("token"):
-                trace["token_at"] = round(time.time() - started, 1)
+                trace["token_at"] = round(now - started, 1)
                 return str(st["token"])
-            now = time.time()
-            # Chi click khi widget bao can tuong tac (before-interactive-callback).
-            # Render 0.15 CPU load widget rat cham: click sang som / click lap lai trong
-            # luc dang verify se lam challenge chay lai tu dau -> khong bao gio xong.
-            if st.get("interactive") and clicks < 4 and (clicks == 0 or now - last_click > 25.0):
+            # Chi click khi widget bao can tuong tac (before-interactive-callback) va
+            # cho ~1.2s de UI checkbox hien ra (Render 0.15 CPU: callback bat truoc khi UI ve xong).
+            # Chi 1 click duy nhat: click lap trong luc verify lam challenge chay lai tu dau.
+            if (
+                st.get("interactive")
+                and clicks < 1
+                and interactive_epoch
+                and now >= interactive_epoch + 1.2
+            ):
                 rects = []
                 try:
                     rr = await self._ev(page, rect_js)
                     rects = json.loads(rr) if rr else []
                 except Exception:
                     rects = []
+                trace["rects"] = rects[:3]
                 if rects:
                     r = rects[0]
                     cx = float(r["x"]) + min(28.0, max(14.0, float(r["w"]) * 0.15))
                     cy = float(r["y"]) + float(r["h"]) / 2.0
                 else:
                     cx, cy = 38.0, 44.0
+                trace["click_x"] = round(cx, 1)
+                trace["click_y"] = round(cy, 1)
                 try:
                     await page.mouse_move(cx - 70, cy - 18)
                     await asyncio.sleep(0.15)
                     await page.mouse_move(cx, cy)
                     await asyncio.sleep(0.1)
                     await page.mouse_click(cx, cy)
-                except Exception:
+                except Exception:  # noqa: BLE001
                     pass
                 clicks += 1
                 last_click = now
                 trace["clicks"].append(round(now - started, 1))
-            if len(trace["samples"]) < 14 and (not trace["samples"] or now - trace["samples"][-1][0] > 5.0):
+            if len(trace["samples"]) < 60 and (not trace["samples"] or now - trace["samples"][-1][0] > 3.0):
                 trace["samples"].append(
-                    [round(now - started, 1), bool(st.get("interactive")), str(st.get("error") or "")[:40]]
+                    [
+                        round(now - started, 1),
+                        bool(st.get("interactive")),
+                        bool(st.get("after")),
+                        str(st.get("error") or "")[:24],
+                        str(st.get("vis") or "")[:9],
+                        bool(st.get("focus")),
+                    ]
                 )
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.5)
         trace["timeout_s"] = round(float(timeout), 1)
         raise TimeoutError(f"Turnstile không có token sau {timeout:.0f}s")
 
