@@ -152,7 +152,7 @@ def ensure_virtual_display() -> str:
             logf = subprocess.DEVNULL
         try:
             _XVFB_PROC = subprocess.Popen(
-                [xvfb, disp, "-screen", "0", "800x600x16", "-ac", "-nolisten", "tcp"],
+                [xvfb, disp, "-screen", "0", "800x600x24", "-ac", "-nolisten", "tcp"],
                 stdout=logf,
                 stderr=logf,
                 start_new_session=True,
@@ -484,7 +484,7 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
         except Exception as e:  # noqa: BLE001
             info["browser_probe"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
 
-    info["code_ver"] = "nd+clickdiag"
+    info["code_ver"] = "nd+retry24"
     info["bg_solve"] = _bg_solve_snapshot()
     if solve_sk and info.get("enabled") and bg:
         info["bg_solve"] = _bg_solve_start(solve_sk, solve_su, solve_to)

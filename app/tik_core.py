@@ -1647,6 +1647,7 @@ class _LocalEzTurnstile:
         started = time.time()
         deadline = started + timeout
         last_click = 0.0
+        last_reset = 0.0
         clicks = 0
         interactive_epoch = 0.0
         trace: dict = {
@@ -1656,11 +1657,54 @@ class _LocalEzTurnstile:
             "tmo_at": None,
             "samples": [],
             "err": "",
+            "errs": [],
+            "resets": [],
             "click_x": None,
             "click_y": None,
             "rects": [],
+            "fp": None,
         }
         self.last_diag = trace
+        # Fingerprint nhan dang may ?o (colorDepth 16, software GL, webdriver...) de chan doan 600010.
+        fp_js = """
+        JSON.stringify((() => {
+            let gl = '';
+            try {
+                const c = document.createElement('canvas');
+                const g = c.getContext('webgl');
+                if (g) {
+                    const d = g.getExtension('WEBGL_debug_renderer_info');
+                    gl = d ? g.getParameter(d.UNMASKED_RENDERER_WEBGL) : g.getParameter(g.RENDERER);
+                }
+            } catch (e) { gl = 'ERR ' + e; }
+            return {
+                wd: !!navigator.webdriver,
+                cd: screen.colorDepth,
+                sw: screen.width, sh: screen.height,
+                dm: navigator.deviceMemory || null,
+                hc: navigator.hardwareConcurrency || 0,
+                lang: navigator.language,
+                tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || ''),
+                gl: String(gl).slice(0, 80),
+                ua: navigator.userAgent.slice(-48)
+            };
+        })())
+        """
+        try:
+            _fpr = await self._ev(page, fp_js)
+            trace["fp"] = json.loads(_fpr) if _fpr else None
+        except Exception:  # noqa: BLE001
+            trace["fp"] = None
+        reset_js = """
+        (() => {
+            try {
+                window._tsToken = null; window._tsError = null;
+                window._tsInteractive = false; window._tsAfter = false; window._tsTimeout = false;
+                if (window.turnstile && window._tsWidget) { turnstile.reset(window._tsWidget); return 'ok'; }
+            } catch (e) { return 'EX ' + e; }
+            return 'no';
+        })()
+        """
         while time.time() < deadline:
             if STOP.is_set():
                 raise _Stopped("Đã dừng")
@@ -1670,9 +1714,13 @@ class _LocalEzTurnstile:
             except Exception:
                 st = {}
             now = time.time()
-            if st.get("interactive") and trace["interactive_at"] is None:
-                trace["interactive_at"] = round(now - started, 1)
+            if st.get("token"):
+                trace["token_at"] = round(now - started, 1)
+                return str(st["token"])
+            if st.get("interactive") and not interactive_epoch:
                 interactive_epoch = now
+                if trace["interactive_at"] is None:
+                    trace["interactive_at"] = round(now - started, 1)
             if st.get("after") and trace["after_at"] is None:
                 trace["after_at"] = round(now - started, 1)
             if st.get("tmo") and trace["tmo_at"] is None:
@@ -1680,27 +1728,42 @@ class _LocalEzTurnstile:
             if st.get("error"):
                 err = str(st["error"])
                 trace["err"] = err
-                desc = {
-                    "110100": "sitekey không hợp lệ",
-                    "110110": "sitekey không tồn tại",
-                    "110200": "domain không được phép với sitekey",
-                    "110600": "challenge hết hạn",
-                    "110620": "interaction hết hạn",
-                    "200500": "iframe Turnstile không tải được",
-                    "600010": "challenge quá thời gian",
-                }.get(err, "")
-                raise RuntimeError(f"Turnstile lỗi {err}{(' — ' + desc) if desc else ''}")
-            if st.get("token"):
-                trace["token_at"] = round(now - started, 1)
-                return str(st["token"])
+                now_s = round(now - started, 1)
+                errs = trace["errs"]
+                if not errs or errs[-1][1] != err or now_s - errs[-1][0] > 1.0:
+                    errs.append([now_s, err])
+                if not err.startswith(("600", "300")):
+                    desc = {
+                        "110100": "sitekey không hợp lệ",
+                        "110110": "sitekey không tồn tại",
+                        "110200": "domain không được phép với sitekey",
+                        "110600": "challenge hết hạn",
+                        "110620": "interaction hết hạn",
+                        "200500": "iframe Turnstile không tải được",
+                    }.get(err, "")
+                    raise RuntimeError(f"Turnstile lỗi {err}{(' — ' + desc) if desc else ''}")
+                # 600* / 300* = generic challenge failure (retryable, CF nghi bot).
+                # Render IP datacenter + CPU 0.15: de Turnstile auto-retry, chu dong reset()
+                # toi da 3 lan (moi lan 8s) de xin challenge moi.
+                if len(trace["resets"]) < 3 and (not trace["resets"] or now - last_reset > 8.0):
+                    try:
+                        await self._ev(page, reset_js)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    last_reset = now
+                    trace["resets"].append(now_s)
+                    clicks = 0
+                    interactive_epoch = 0.0
+                    last_click = 0.0
+                    await asyncio.sleep(1.0)
+                    continue
             # Chi click khi widget bao can tuong tac (before-interactive-callback) va
-            # cho ~1.2s de UI checkbox hien ra (Render 0.15 CPU: callback bat truoc khi UI ve xong).
-            # Chi 1 click duy nhat: click lap trong luc verify lam challenge chay lai tu dau.
+            # cho ~1.5s de UI checkbox hien ra (Render 0.15 CPU: callback bat truoc khi UI ve xong).
             if (
                 st.get("interactive")
                 and clicks < 1
                 and interactive_epoch
-                and now >= interactive_epoch + 1.2
+                and now >= interactive_epoch + 1.5
             ):
                 rects = []
                 try:
@@ -1718,17 +1781,23 @@ class _LocalEzTurnstile:
                 trace["click_x"] = round(cx, 1)
                 trace["click_y"] = round(cy, 1)
                 try:
-                    await page.mouse_move(cx - 70, cy - 18)
-                    await asyncio.sleep(0.15)
+                    # Di chuyen chuot nhieu buoc co jitter thay vi nhay 1 buoc (tin hieu nguoi).
+                    await page.mouse_move(cx - 90, cy + 24)
+                    await asyncio.sleep(0.05)
+                    for si in range(1, 9):
+                        fx = (cx - 90) + (90.0 * si / 8.0) + (2.0 if si % 2 else -2.0)
+                        fy = (cy + 24) + (-24.0 * si / 8.0) + (1.5 if si % 3 else -1.5)
+                        await page.mouse_move(fx, fy)
+                        await asyncio.sleep(0.04)
                     await page.mouse_move(cx, cy)
-                    await asyncio.sleep(0.1)
+                    await asyncio.sleep(0.12)
                     await page.mouse_click(cx, cy)
                 except Exception:  # noqa: BLE001
                     pass
                 clicks += 1
                 last_click = now
                 trace["clicks"].append(round(now - started, 1))
-            if len(trace["samples"]) < 60 and (not trace["samples"] or now - trace["samples"][-1][0] > 3.0):
+            if len(trace["samples"]) < 80 and (not trace["samples"] or now - trace["samples"][-1][0] > 3.0):
                 trace["samples"].append(
                     [
                         round(now - started, 1),
@@ -1739,7 +1808,7 @@ class _LocalEzTurnstile:
                         bool(st.get("focus")),
                     ]
                 )
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(1.0 if (st.get("after") and not st.get("token")) else 0.5)
         trace["timeout_s"] = round(float(timeout), 1)
         raise TimeoutError(f"Turnstile không có token sau {timeout:.0f}s")
 
