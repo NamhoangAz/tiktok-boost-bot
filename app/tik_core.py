@@ -1739,6 +1739,8 @@ class _LocalEzTurnstile:
             trace["fp"] = None
 
         async def _human_click(r: dict, rects: list) -> list:
+            from nodriver import cdp as _cdp
+
             trace["rects"] = rects[:4]
             trace["click_rect"] = [
                 round(float(r["x"]), 1),
@@ -1750,36 +1752,65 @@ class _LocalEzTurnstile:
             cy = float(r["y"]) + float(r["h"]) / 2.0
             trace["click_x"] = round(cx, 1)
             trace["click_y"] = round(cy, 1)
+
+            async def _move(x: float, y: float) -> None:
+                # dispatchMouseEvent thuan. KHONG dung page.mouse_move cua nodriver: no ban
+                # 1 mouseReleased sau moi lan move va xuat phat tu (0,0) -> chuot "ma".
+                await page.send(
+                    _cdp.input_.dispatch_mouse_event("mouseMoved", x=float(x), y=float(y), buttons=0)
+                )
+
             # Cua so phai co focus truoc khi click (Xvfb khong co WM: click vao cua so
             # chua focus co the bi tieu lam thao tac activate).
             try:
                 await page.bring_to_front()
             except Exception:  # noqa: BLE001
                 pass
-            # Dua chuot lang vong tren trang (diem xuat phat ngau nhien) roi moi toi checkbox:
-            # duong bezier bac 2, 12-16 buoc co jitter, delay tung buoc, dung lai roi click.
-            sx = max(4.0, cx - random.uniform(80.0, 170.0))
-            sy = min(700.0, max(4.0, cy + random.uniform(16.0, 70.0)))
-            wx = max(4.0, sx - random.uniform(60.0, 140.0))
-            wy = min(700.0, max(4.0, sy + random.uniform(-40.0, 40.0)))
-            await page.mouse_move(wx, wy)
-            await asyncio.sleep(random.uniform(0.08, 0.2))
-            await page.mouse_move(sx, sy)
-            await asyncio.sleep(random.uniform(0.06, 0.14))
-            mx = (sx + cx) / 2.0 + random.uniform(-14.0, 14.0)
-            my = (sy + cy) / 2.0 + random.uniform(-22.0, 22.0)
-            steps = random.randint(12, 16)
+            # Diem xuat phat tu phia duoi-ben phai checkbox, lang vong 1 diem (vung noi dung),
+            # roi ve dich theo bezier bac 2 nhieu buoc + jitter, dung lai roi click.
+            sx = min(1240.0, cx + random.uniform(90.0, 300.0))
+            sy = min(660.0, cy + random.uniform(40.0, 190.0))
+            wx = min(1240.0, max(20.0, sx + random.uniform(60.0, 180.0)))
+            wy = min(660.0, max(20.0, sy + random.uniform(-70.0, 70.0)))
+            await _move(wx, wy)
+            await asyncio.sleep(random.uniform(0.09, 0.22))
+            await _move(sx, sy)
+            await asyncio.sleep(random.uniform(0.06, 0.16))
+            mx = (sx + cx) / 2.0 + random.uniform(-18.0, 18.0)
+            my = (sy + cy) / 2.0 + random.uniform(-26.0, 26.0)
+            steps = random.randint(14, 22)
             for si in range(1, steps + 1):
                 t = si / float(steps)
                 bx = (1 - t) ** 2 * sx + 2 * (1 - t) * t * mx + t ** 2 * cx
                 by = (1 - t) ** 2 * sy + 2 * (1 - t) * t * my + t ** 2 * cy
                 if si < steps:
-                    bx += random.uniform(-1.2, 1.2)
-                    by += random.uniform(-1.2, 1.2)
-                await page.mouse_move(bx, by)
-                await asyncio.sleep(random.uniform(0.012, 0.045))
-            await asyncio.sleep(random.uniform(0.12, 0.26))
-            await page.mouse_click(cx, cy)
+                    bx += random.uniform(-1.4, 1.4)
+                    by += random.uniform(-1.4, 1.4)
+                await _move(bx, by)
+                await asyncio.sleep(random.uniform(0.010, 0.040))
+            await asyncio.sleep(random.uniform(0.10, 0.24))
+            # Click that: mousePressed -> giu 50-110ms -> mouseReleased (buttons=0 dung chuan)
+            await page.send(
+                _cdp.input_.dispatch_mouse_event(
+                    "mousePressed",
+                    x=float(cx),
+                    y=float(cy),
+                    button=_cdp.input_.MouseButton("left"),
+                    buttons=1,
+                    click_count=1,
+                )
+            )
+            await asyncio.sleep(random.uniform(0.05, 0.11))
+            await page.send(
+                _cdp.input_.dispatch_mouse_event(
+                    "mouseReleased",
+                    x=float(cx),
+                    y=float(cy),
+                    button=_cdp.input_.MouseButton("left"),
+                    buttons=0,
+                    click_count=1,
+                )
+            )
             return [round(wx, 1), round(wy, 1), round(sx, 1), round(sy, 1), steps]
 
         while time.time() < deadline:
