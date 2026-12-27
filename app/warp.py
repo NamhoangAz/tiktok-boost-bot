@@ -177,12 +177,16 @@ def _write_wireproxy_conf(wdir: str, prof: dict) -> str:
     if not addr and prof.get("addresses"):
         addr = prof["addresses"][0]
     ep = _resolve_endpoint(prof.get("endpoint", ""))
-    # KHONG dua DNS = 1.1.1.1 vao [Interface]: wireproxy se SystemDNS=true va resolve
-    # hostname dich bang resolver cua host (Render DNS), tranh treo DNS qua tunnel.
+    # DNS mode:
+    #  - "tunnel" (default): DNS = 1.1.1.1 -> wireproxy tu resolve hostname dich qua tunnel
+    #  - "system": bo DNS -> SystemDNS, Go resolver cua host (Render DNS) resolve
+    dns_mode = (os.getenv("TIK_WARP_DNS") or "tunnel").strip().lower()
+    dns_line = "DNS = 1.1.1.1\n" if dns_mode != "system" else ""
     conf = (
         "[Interface]\n"
         f"Address = {addr}\n"
         f"PrivateKey = {prof.get('private_key', '')}\n"
+        f"{dns_line}"
         "MTU = 1280\n"
         "\n"
         "[Peer]\n"
@@ -506,7 +510,14 @@ def warp_info(ensure: bool = False, check_url: str = "") -> dict:
         "port": warp_port(),
         "running": running,
         "error": _STATE.get("error") or "",
+        "dns_mode": (os.getenv("TIK_WARP_DNS") or "tunnel").strip().lower(),
     }
+    if ensure:
+        try:
+            with open("/etc/resolv.conf", encoding="utf-8", errors="replace") as _f:
+                info["resolv"] = " | ".join(_f.read().splitlines()[:6])
+        except Exception:  # noqa: BLE001
+            pass
     port = warp_port()
     if running and _port_open(port + 1):
         info["metrics"] = _wg_metrics()
