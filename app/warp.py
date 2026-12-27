@@ -264,6 +264,52 @@ def _trace_via(port: int) -> dict:
     }
 
 
+def _tls_probe(port: int, host: str, to: float = 8.0) -> dict:
+    """Tach rieng thoi gian SOCKS/TCP connect vs TLS handshake vs HTTP tra loi."""
+    import ssl
+
+    out: dict = {}
+    t0 = time.time()
+    try:
+        import socks
+
+        s = socks.socksocket()
+        s.set_proxy(socks.SOCKS5, "127.0.0.1", port, rdns=True)
+        s.settimeout(to)
+        s.connect((host, 443))
+        out["tcp_ms"] = int((time.time() - t0) * 1000)
+    except Exception as e:  # noqa: BLE001
+        out["tcp_err"] = f"{type(e).__name__}: {str(e)[:80]}"
+        out["tcp_ms"] = int((time.time() - t0) * 1000)
+        return out
+    t1 = time.time()
+    try:
+        ctx = ssl.create_default_context()
+        ss = ctx.wrap_socket(s, server_hostname=host)
+        out["tls_ms"] = int((time.time() - t1) * 1000)
+    except Exception as e:  # noqa: BLE001
+        out["tls_err"] = f"{type(e).__name__}: {str(e)[:80]}"
+        out["tls_ms"] = int((time.time() - t1) * 1000)
+        try:
+            s.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return out
+    t2 = time.time()
+    try:
+        ss.sendall(f"HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+        first = ss.recv(120).decode("latin1", "replace").splitlines()[0] if True else ""
+        out["http_ms"] = int((time.time() - t2) * 1000)
+        out["status"] = first[:40]
+    except Exception as e:  # noqa: BLE001
+        out["http_err"] = f"{type(e).__name__}: {str(e)[:80]}"
+    try:
+        ss.close()
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
 def _wg_metrics() -> dict:
     """Doc /metrics cua wireproxy (-i 127.0.0.1:<port+1>): handshake + tx/rx bytes."""
     import urllib.request
@@ -508,6 +554,7 @@ def warp_info(ensure: bool = False, check_url: str = "") -> dict:
                 info["dns"] = sorted({ai[4][0] for ai in socket.getaddrinfo("tikfollowers.com", 443, type=socket.SOCK_STREAM)})
             except Exception as e:  # noqa: BLE001
                 info["dns"] = f"{type(e).__name__}: {e}"
+            info["tls"] = {h: _tls_probe(port, h) for h in ("tikfollowers.com", "discord.com", "www.cloudflare.com")}
     if not running and _STATE.get("last_diag"):
         info["last_diag"] = _STATE["last_diag"]
     lp = _STATE.get("log_path") or ""
