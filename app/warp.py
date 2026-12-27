@@ -242,7 +242,11 @@ def _socks_probe(port: int, url: str, timeout: float = 10.0) -> str:
 
 
 def _trace_via(port: int) -> dict:
-    txt = _socks_probe(port, "https://www.cloudflare.com/cdn-cgi/trace")
+    try:
+        txt = _socks_probe(port, "https://www.cloudflare.com/cdn-cgi/trace", timeout=8.0)
+    except Exception:  # noqa: BLE001
+        # Fallback IP literal: tunnel song ke ca khi DNS noi bo cua wireproxy hong
+        txt = _socks_probe(port, "https://1.1.1.1/cdn-cgi/trace", timeout=8.0)
     tr = dict(ln.split("=", 1) for ln in txt.splitlines() if "=" in ln)
     org = ""
     try:
@@ -428,13 +432,21 @@ def warp_info(ensure: bool = False) -> dict:
     }
     port = warp_port()
     if running and _port_open(port):
+        # Thu IP literal (khong can DNS): phan biet tunnel chet vs DNS hong
+        for key, url in (("raw_http", "http://1.1.1.1/cdn-cgi/trace"), ("raw_https", "https://1.1.1.1/cdn-cgi/trace")):
+            try:
+                txt = _socks_probe(port, url, timeout=6.0)
+                tr = dict(ln.split("=", 1) for ln in txt.splitlines() if "=" in ln)
+                info[key] = {"ip": tr.get("ip", ""), "warp": tr.get("warp", ""), "loc": tr.get("loc", ""), "colo": tr.get("colo", "")}
+            except Exception as e:  # noqa: BLE001
+                info[key] = {"error": f"{type(e).__name__}: {str(e)[:100]}"}
         try:
             info["via"] = _trace_via(port)
         except Exception as e:  # noqa: BLE001
             info["via_error"] = f"{type(e).__name__}: {str(e)[:120]}"
     lp = _STATE.get("log_path") or ""
     if lp:
-        tail = _log_tail(lp, 240)
+        tail = _log_tail(lp, 1600)
         if tail:
             info["log"] = tail
     return info
