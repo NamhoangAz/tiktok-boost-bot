@@ -391,6 +391,12 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
                     sysinfo[os.path.basename(_cg)] = _f.read().strip()[:200]
             except Exception:
                 pass
+        try:
+            with open("/sys/fs/cgroup/memory.stat", encoding="utf-8") as _f:
+                _st = dict(ln.split()[:2] for ln in _f.read().splitlines() if " " in ln)
+            sysinfo["mem_stat_mb"] = {k: round(int(_st.get(k, "0")) / 1048576.0, 1) for k in ("anon", "file", "slab", "shmem")}
+        except Exception:
+            pass
         info["sys"] = sysinfo
     except Exception as e:  # noqa: BLE001
         info["sys"] = {"error": f"{type(e).__name__}: {e}"}

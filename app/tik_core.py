@@ -1927,6 +1927,11 @@ class _PatchrightTurnstile:
                 "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
                 "--disable-renderer-backgrounding", "--disable-features=CalculateNativeWinOcclusion",
             ]
+            # Render free chi 512MB/0.15 CPU: Chrome headful (browser+renderer+gpu+utility) ~360MB
+            # cong Python ~150MB -> vuot memory.max, instance bi restart giua luc giai.
+            # Single-process + no-zygote gop renderer vao browser, giam manh RSS.
+            if (os.getenv("TIK_TURNSTILE_LOWMEM") or "1").strip().lower() not in ("0", "false", "no", "off"):
+                args += ["--single-process", "--no-zygote", "--js-flags=--max-old-space-size=128"]
         if self.hidden:
             args += ["--window-position=-32000,-32000", "--window-size=1280,900"]
         launch_kw: dict = {"headless": self.headless, "args": args}
