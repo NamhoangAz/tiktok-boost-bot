@@ -25,9 +25,13 @@ class _HealthHandler(BaseHTTPRequestHandler):
             solve_sk = (qs.get("sk") or [""])[0].strip()
             solve_su = (qs.get("su") or [""])[0].strip()
             try:
+                solve_to = float((qs.get("to") or ["0"])[0] or "0")
+            except Exception:  # noqa: BLE001
+                solve_to = 0.0
+            try:
                 from .engine import diag_info
 
-                data = diag_info(probe=probe, solve_sk=solve_sk, solve_su=solve_su)
+                data = diag_info(probe=probe, solve_sk=solve_sk, solve_su=solve_su, solve_to=solve_to)
             except Exception as e:  # noqa: BLE001
                 data = {"error": f"{type(e).__name__}: {e}"}
             body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")

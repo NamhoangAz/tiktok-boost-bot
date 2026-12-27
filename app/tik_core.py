@@ -1900,10 +1900,12 @@ class _PatchrightTurnstile:
         self.hidden = bool(hidden) and not self.headless
         self.last_ms = 0.0
         self.last_error = ""
+        self.last_diag: dict = {}
 
     def solve(self, sitekey: str, siteurl: str, action: str = "", proxy: str | None = None, timeout: float | None = None) -> str:
         t0 = time.perf_counter()
         self.last_error = ""
+        self.last_diag = {}
         try:
             from patchright.sync_api import sync_playwright
         except ImportError as e:
@@ -1946,17 +1948,61 @@ class _PatchrightTurnstile:
                 pass
 
         t_total = float(timeout or self.timeout)
-        pw = browser = None
+        pw = browser = page = None
         token = ""
+        console_msgs: list[str] = []
+        page_errors: list[str] = []
+        net_log: list[str] = []
+        failed_log: list[str] = []
+
+        def _snapshot() -> dict:
+            d: dict = {}
+            try:
+                d["url"] = page.url
+                d["title"] = page.title()
+                d["turnstile_js"] = page.evaluate("typeof window.turnstile")
+                d["body_text"] = (page.inner_text("body") or "")[:400]
+                d["frames"] = [f.url[:180] for f in page.frames if f.url and f.url != "about:blank"][:8]
+                el = page.query_selector("[name=cf-turnstile-response]")
+                d["has_response_input"] = bool(el)
+                d["response_value_len"] = len((el.get_attribute("value") or "").strip()) if el else 0
+                w = page.query_selector(".cf-turnstile")
+                d["widget_html"] = (w.inner_html() if w else "")[:600]
+                d["widget_box"] = w.bounding_box() if w else None
+                d["console"] = console_msgs[-12:]
+                d["page_errors"] = page_errors[-6:]
+                d["net"] = net_log[-12:]
+                d["failed"] = failed_log[-12:]
+                shot = page.screenshot(type="jpeg", quality=35)
+                import base64 as _b64
+
+                d["shot_jpeg_b64"] = _b64.b64encode(shot).decode("ascii")
+                d["shot_bytes"] = len(shot)
+            except Exception as e:  # noqa: BLE001
+                d["snap_err"] = f"{type(e).__name__}: {e}"[:200]
+            return d
+
         try:
             pw = sync_playwright().start()
             browser = pw.chromium.launch(**launch_kw)
             page = browser.new_page()
+            page.on("console", lambda m: console_msgs.append(f"{m.type}: {(m.text or '')[:200]}"))
+            page.on("pageerror", lambda e: page_errors.append(str(e)[:200]))
+            page.on("requestfailed", lambda r: failed_log.append(f"{r.url[:150]} :: {r.failure}"))
+
+            def _on_response(resp):
+                u = resp.url or ""
+                if "challenges.cloudflare.com" in u or "turnstile" in u:
+                    net_log.append(f"{resp.status} {u[:170]}")
+
+            page.on("response", _on_response)
             page.route(
                 target,
                 lambda route: route.fulfill(body=html, status=200, content_type="text/html; charset=utf-8"),
             )
+            t_nav = time.perf_counter()
             page.goto(target, timeout=max(15000, int(t_total * 1000)))
+            self.last_diag["nav_ms"] = round((time.perf_counter() - t_nav) * 1000.0, 1)
             deadline = time.time() + t_total
             attempt = 0
             while time.time() < deadline:
@@ -1977,7 +2023,9 @@ class _PatchrightTurnstile:
                     pass
                 attempt += 1
                 STOP.wait(0.6)
+            self.last_diag["attempts"] = attempt
             if not token:
+                self.last_diag["snapshot"] = _snapshot()
                 raise RuntimeError("Hết thời gian, không lấy được token Turnstile (patchright)")
             return token
         except Exception as e:
@@ -2080,7 +2128,7 @@ class TurnstileSolver:
             "ez-service": f"EzSolver service ({self.ezsolver_url})",
         }.get(self.backend, self.backend)
 
-    def solve(self, sitekey: str, siteurl: str, action: str = TURNSTILE_ACTION, proxy: str | None = None) -> str:
+    def solve(self, sitekey: str, siteurl: str, action: str = TURNSTILE_ACTION, proxy: str | None = None, timeout: float | None = None) -> str:
         if not self.enabled:
             raise RuntimeError("Turnstile solver đang tắt (--turnstile off)")
         if not _is_turnstile_sitekey(sitekey):
@@ -2091,7 +2139,7 @@ class TurnstileSolver:
                 self._gh = _PatchrightTurnstile(timeout=self.timeout, headless=self.headless, hidden=self.hidden)
             with self._solve_sem:
                 try:
-                    tok = self._gh.solve(sitekey, siteurl, action, proxy=proxy, timeout=self.timeout)
+                    tok = self._gh.solve(sitekey, siteurl, action, proxy=proxy, timeout=float(timeout or self.timeout))
                 finally:
                     self.last_ms = float(getattr(self._gh, "last_ms", 0.0) or 0.0)
             return tok
