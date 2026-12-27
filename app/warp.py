@@ -195,6 +195,10 @@ def _write_wireproxy_conf(wdir: str, prof: dict) -> str:
         f"Endpoint = {ep}\n"
         "PersistentKeepalive = 25\n"
         "\n"
+        "\n"
+        "[Resolve]\n"
+        "ResolveStrategy = ipv4\n"
+        "\n"
         "[Socks5]\n"
         f"BindAddress = 127.0.0.1:{warp_port()}\n"
     )
@@ -268,7 +272,7 @@ def _trace_via(port: int) -> dict:
     }
 
 
-def _tls_probe(port: int, host: str, to: float = 8.0) -> dict:
+def _tls_probe(port: int, host: str, to: float = 5.0) -> dict:
     """Tach rieng thoi gian SOCKS/TCP connect vs TLS handshake vs HTTP tra loi."""
     import ssl
 
@@ -314,7 +318,7 @@ def _tls_probe(port: int, host: str, to: float = 8.0) -> dict:
     return out
 
 
-def _tcp_probe(port: int, host: str, dport: int, to: float = 6.0) -> dict:
+def _tcp_probe(port: int, host: str, dport: int, to: float = 4.0) -> dict:
     """SOCKS5 CONNECT toi host:dport, chi do buoc TCP (khong TLS)."""
     import socks
 
@@ -592,7 +596,31 @@ def warp_info(ensure: bool = False, check_url: str = "") -> dict:
                 "172.67.197.152:443": _tcp_probe(port, "172.67.197.152", 443),
                 "discord:443": _tcp_probe(port, "discord.com", 443),
                 "www.cloudflare.com:443": _tcp_probe(port, "www.cloudflare.com", 443),
+                # A-only hostname (nip.io tra A, khong AAAA): neu cai nay OK thi loi la AAAA
+                "104.21.36.168.nip.io:443": _tcp_probe(port, "104.21.36.168.nip.io", 443),
+                # IPv6 literal: neu treo thi dial IPv6 qua tunnel chet
+                "v6:443": _tcp_probe(port, "2606:4700:3035::6815:24a8", 443),
             }
+            # DoH AAAA qua tunnel (IP literal 1.1.1.1): WARP DNS co tra AAAA khong
+            try:
+                import requests as _rq
+
+                _s = _rq.Session()
+                _s.trust_env = False
+                _px = f"socks5h://127.0.0.1:{port}"
+                _s.proxies = {"http": _px, "https": _px}
+                _r = _s.get(
+                    "https://1.1.1.1/dns-query?name=tikfollowers.com&type=AAAA",
+                    headers={"accept": "application/dns-json"},
+                    timeout=8.0,
+                )
+                _j = _r.json()
+                info["doh_aaaa"] = {
+                    "status": _j.get("Status"),
+                    "ans": [a.get("data") for a in (_j.get("Answer") or [])][:4],
+                }
+            except Exception as e:  # noqa: BLE001
+                info["doh_aaaa"] = {"error": f"{type(e).__name__}: {str(e)[:100]}"}
     if not running and _STATE.get("last_diag"):
         info["last_diag"] = _STATE["last_diag"]
     lp = _STATE.get("log_path") or ""
