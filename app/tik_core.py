@@ -1918,6 +1918,8 @@ class _PatchrightTurnstile:
         html = self.HTML.format(sitekey=sitekey, action=(f' data-action="{action}"' if action else ""))
 
         args = ["--window-size=1280,900", "--mute-audio"]
+        if os.name != "nt":
+            args += ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
         if self.hidden:
             args += ["--window-position=-32000,-32000", "--window-size=1280,900"]
         launch_kw: dict = {"headless": self.headless, "args": args}

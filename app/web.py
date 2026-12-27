@@ -16,6 +16,23 @@ class _HealthHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if path == "/diag":
+            import json
+
+            probe = "probe=1" in (self.path.split("?", 1)[1] if "?" in self.path else "")
+            try:
+                from .engine import diag_info
+
+                data = diag_info(probe=probe)
+            except Exception as e:  # noqa: BLE001
+                data = {"error": f"{type(e).__name__}: {e}"}
+            body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         body = b"not found\n"
         self.send_response(404)
         self.send_header("Content-Type", "text/plain; charset=utf-8")

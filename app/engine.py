@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 import threading
 import time
 
@@ -51,27 +52,105 @@ def _solver_headless() -> bool:
     return os.name != "nt" and not (os.getenv("DISPLAY") or "").strip()
 
 
+_SOLVER_ATTEMPTS: list[str] = []
+
+
 def _make_solver():
     """Turnstile solver dùng chung cho mọi Endpoint (auto: CapMonster -> EzSolver -> Chrome/Camoufox)."""
     mode = (os.getenv("TIK_TURNSTILE") or "auto").strip().lower() or "auto"
-    kw = dict(
-        capmonster_key=(os.getenv("CAPMONSTER_API_KEY") or "").strip(),
-        ezsolver_url=(os.getenv("EZSOLVER_URL") or "").strip(),
-        timeout=float(os.getenv("TIK_TURNSTILE_TIMEOUT") or "60"),
-        headless=_solver_headless(),
-        hidden=(os.getenv("TIK_TURNSTILE_SHOW") or "").strip().lower() not in ("1", "true", "yes", "on"),
-        workers=int(os.getenv("TIK_TURNSTILE_WORKERS") or "0"),
-    )
+    _SOLVER_ATTEMPTS.clear()
+    try:
+        kw = dict(
+            capmonster_key=(os.getenv("CAPMONSTER_API_KEY") or "").strip(),
+            ezsolver_url=(os.getenv("EZSOLVER_URL") or "").strip(),
+            timeout=float(os.getenv("TIK_TURNSTILE_TIMEOUT") or "60"),
+            headless=_solver_headless(),
+            hidden=(os.getenv("TIK_TURNSTILE_SHOW") or "").strip().lower() not in ("1", "true", "yes", "on"),
+            workers=int(os.getenv("TIK_TURNSTILE_WORKERS") or "0"),
+        )
+    except Exception as e:  # noqa: BLE001
+        _SOLVER_ATTEMPTS.append(f"kw: {type(e).__name__}: {e}")
+        return tik_core.TurnstileSolver(mode="off")
     try:
         return tik_core.TurnstileSolver(mode=mode, **kw)
-    except Exception:
+    except Exception as e:  # noqa: BLE001
+        _SOLVER_ATTEMPTS.append(f"{mode}: {type(e).__name__}: {e}")
         # vd mode=capmonster thiếu key / mode=ez-service thiếu URL -> thử auto rồi mới tắt
         if mode == "off":
             return tik_core.TurnstileSolver(mode="off")
         try:
             return tik_core.TurnstileSolver(mode="auto", **kw)
-        except Exception:
+        except Exception as e2:  # noqa: BLE001
+            _SOLVER_ATTEMPTS.append(f"auto: {type(e2).__name__}: {e2}")
             return tik_core.TurnstileSolver(mode="off")
+
+
+def diag_info(probe: bool = False) -> dict:
+    """Thông tin chẩn đoán solver Turnstile cho endpoint /diag (không chứa secret)."""
+    from . import tik_core as _core
+
+    mode = (os.getenv("TIK_TURNSTILE") or "auto").strip().lower() or "auto"
+    info: dict = {
+        "os": os.name,
+        "platform": sys.platform,
+        "env": {
+            "TIK_TURNSTILE": os.getenv("TIK_TURNSTILE"),
+            "TIK_TURNSTILE_HEADLESS": os.getenv("TIK_TURNSTILE_HEADLESS"),
+            "TIK_TURNSTILE_WORKERS": os.getenv("TIK_TURNSTILE_WORKERS"),
+            "TIK_TURNSTILE_TIMEOUT": os.getenv("TIK_TURNSTILE_TIMEOUT"),
+            "DISPLAY": bool((os.getenv("DISPLAY") or "").strip()),
+            "RENDER": os.getenv("RENDER"),
+            "RENDER_SERVICE_ID": os.getenv("RENDER_SERVICE_ID"),
+            "HAS_CAPMONSTER_KEY": bool((os.getenv("CAPMONSTER_API_KEY") or "").strip()),
+            "HAS_EZSOLVER_URL": bool((os.getenv("EZSOLVER_URL") or "").strip()),
+        },
+        "mode": mode,
+        "headless": _solver_headless(),
+        "patchright_available": _core._patchright_available(),
+        "camoufox_available": _core._camoufox_available(),
+    }
+    try:
+        s = _make_solver()
+        info.update(
+            backend=s.backend,
+            enabled=bool(s.enabled),
+            describe=s.describe(),
+            requested_mode=getattr(s, "requested_mode", mode),
+            attempts=list(_SOLVER_ATTEMPTS),
+        )
+    except Exception as e:  # noqa: BLE001
+        info["solver_error"] = f"{type(e).__name__}: {e}"
+        info["attempts"] = list(_SOLVER_ATTEMPTS)
+
+    try:
+        cache = os.path.join(os.path.expanduser("~"), ".cache", "ms-playwright")
+        info["playwright_cache"] = {
+            "path": cache,
+            "exists": os.path.isdir(cache),
+            "entries": sorted(os.listdir(cache))[:10] if os.path.isdir(cache) else [],
+        }
+    except Exception as e:  # noqa: BLE001
+        info["playwright_cache"] = {"error": f"{type(e).__name__}: {e}"}
+
+    if probe and info.get("patchright_available"):
+        try:
+            from patchright.sync_api import sync_playwright
+
+            pw = sync_playwright().start()
+            try:
+                exe = pw.chromium.executable_path
+                args = ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+                b = pw.chromium.launch(headless=True, args=args)
+                page = b.new_page()
+                page.set_content("<html><body>ok</body></html>")
+                title = page.inner_text("body")
+                b.close()
+                info["browser_probe"] = {"ok": True, "exe": exe, "body": title[:20]}
+            finally:
+                pw.stop()
+        except Exception as e:  # noqa: BLE001
+            info["browser_probe"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
+    return info
 
 
 def _build_client(provider: str, accounts: list[Account], rules: Rules, hc_solver=None):
