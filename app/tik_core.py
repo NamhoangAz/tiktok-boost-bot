@@ -1,24 +1,5 @@
 #!/usr/bin/env python3
-"""Tăng Follow & Like TikTok đa luồng (gộp fl.py + vd.py).
-
-Tự nhận diện mục tiêu:
-- Username / link profile TikTok -> tăng Follow
-- Link video / photo / Video ID -> tăng Like
-Có thể ép chế độ bằng `-m follow` hoặc `-m like`.
-
-Cloudflare / Turnstile:
-- Ép requests đi IPv4 (Cloudflare hay chặn IPv6 của mạng nhà).
-- Tự lấy /api/token?scope=tools và giải Turnstile human_check bằng:
-  * **Camoufox local** — code captcha local đã NHÚNG THẲNG trong file này
-    (không cần /root/fl hay module ngoài; chỉ cần package `camoufox` +
-    Xvfb khi chạy Linux). Đây là backend mặc định (`--turnstile auto`).
-  * Chrome thật qua nodriver (kiểu EzSolver), EzSolver service, hoặc
-    CapMonster Cloud — giữ nguyên làm fallback.
-- Mỗi request API gửi kèm X-Request-Token + X-Human-Check mới (token Turnstile
-  dùng 1 lần), tự retry khi gặp token_* / human_check.
-- Fast path: gọi thẳng /api/process (1 token) thay vì search + process; số thật
-  before/after lấy từ livecounts.nl.
-"""
+"""TikTok Boost — Follow / Like / View đa luồng, đa provider."""
 from __future__ import annotations
 
 import argparse
@@ -112,6 +93,79 @@ PROVIDERS = {
         },
         "style": "bright_yellow",
         "kinds": ("follow", "view"),
+    },
+    "tikyfree": {
+        "name": "TikyFree",
+        "short": "TY",
+        "base": "https://tikyfree.com",
+        "landings": {
+            "follow": "/free-tiktok-followers",
+            "like": "/free-tiktok-likes",
+            "view": "/free-tiktok-views",
+        },
+        "style": "bright_blue",
+        "kinds": ("follow", "like", "view"),
+    },
+    "mefreesocial": {
+        "name": "MeFreeSocial",
+        "short": "MF",
+        "base": "https://mefreesocial.com",
+        "landings": {
+            "follow": "/tiktok/free-followers",
+            "like": "/tiktok/free-likes",
+            "view": "/tiktok/free-views",
+        },
+        "style": "bright_green",
+        "kinds": ("follow", "like", "view"),
+    },
+    "fameviso": {
+        "name": "FameViso",
+        "short": "FV",
+        "base": "https://fameviso.com",
+        "landings": {
+            "follow": "/free-tiktok-followers/",
+            "like": "/free-tiktok-likes/",
+            "view": "/free-tiktok-views/",
+        },
+        "style": "bright_magenta",
+        "kinds": ("follow", "like", "view"),
+    },
+    "naizop": {
+        "name": "Naizop",
+        "short": "NZ",
+        "base": "https://naizop.com",
+        "landings": {
+            "follow": "/free-tiktok-followers",
+            "like": "/free-tiktok-likes",
+            "view": "/free-tiktok-views",
+        },
+        "style": "bright_cyan",
+        "kinds": ("follow", "like", "view"),
+    },
+    "sitefame": {
+        "name": "SiteFame",
+        "short": "SF",
+        "base": "https://sitefame.com",
+        "landings": {
+            "follow": "/free-tiktok-followers/",
+            "like": "/free-tiktok-likes/",
+            "view": "/free-tiktok-views/",
+        },
+        "style": "bright_yellow",
+        "kinds": ("follow", "like", "view"),
+    },
+    "heyfreefollowers": {
+        "name": "HeyFreeFollowers",
+        "short": "HF",
+        "base": "https://heyfreefollowers.com",
+        "landings": {
+            "follow": "/free-tiktok-followers/",
+            "like": "/free-tiktok-likes/",
+            "view": "/free-tiktok-views/",
+        },
+        "style": "green",
+        "kinds": ("follow", "like", "view"),
+        "in_all": False,
     },
 }
 STATE_FILE = "tik_state.json"
@@ -427,6 +481,7 @@ def _usage_inc_global() -> None:
     usage_save()
 
 
+
 class _Stopped(RuntimeError):
     """Ném ra khi STOP được bật để hủy nhanh các việc đang chờ."""
 
@@ -651,7 +706,14 @@ def _provider_pause(provider: str, kind: str = "") -> dict:
 
 
 def defer(t: dict, wake: float, everyone: bool, reason: str = "") -> None:
-    t["ready_at"] = max(t["ready_at"], wake)
+    cur_ready = float(t.get("ready_at") or 0.0)
+    now = time.time()
+    new_ready = max(cur_ready, float(wake))
+    add_delay = max(0.0, new_ready - max(cur_ready, now))
+    if add_delay > 0:
+        t["delay_s_last"] = round(add_delay, 1)
+        t["delay_s_total"] = round(float(t.get("delay_s_total") or 0.0) + add_delay, 1)
+    t["ready_at"] = new_ready
     t["phase"] = "wait"
     if reason:
         t["wait_reason"] = reason
@@ -1083,12 +1145,10 @@ class _LocalEzTurnstile:
         u = urlparse(siteurl)
         origin = f"{u.scheme}://{u.netloc}"
         await self._ensure_browser(uc)
+        if not await _async_acquire_stop(self._sem):
+            raise _Stopped("Đã dừng")
         lane = None
-        acquired = False
         try:
-            if not await _async_acquire_stop(self._sem):
-                raise _Stopped("Đã dừng")
-            acquired = True
             lane = await self._acquire_lane()
             page = lane.page
             await self._goto_origin(lane, origin, timeout)
@@ -1157,8 +1217,7 @@ class _LocalEzTurnstile:
         finally:
             if lane is not None and lane in self._lanes:
                 self._idle.append(lane)
-            if acquired and self._sem is not None:
-                self._sem.release()
+            self._sem.release()
 
     def fetch_api(
         self,
@@ -1196,12 +1255,10 @@ class _LocalEzTurnstile:
             if f"{ru.scheme}://{ru.netloc}" == origin:
                 ref = referrer
         await self._ensure_browser(uc)
+        if not await _async_acquire_stop(self._sem):
+            raise _Stopped("Đã dừng")
         lane = None
-        acquired = False
         try:
-            if not await _async_acquire_stop(self._sem):
-                raise _Stopped("Đã dừng")
-            acquired = True
             lane = await self._acquire_lane()
             await self._goto_origin(lane, origin, timeout)
             clean_headers: dict[str, str] = {}
@@ -1264,8 +1321,7 @@ class _LocalEzTurnstile:
         finally:
             if lane is not None and lane in self._lanes:
                 self._idle.append(lane)
-            if acquired and self._sem is not None:
-                self._sem.release()
+            self._sem.release()
 
     def _hide_browser_window_now(self) -> int:
         if not self.hidden or sys.platform != "win32" or self._browser is None:
@@ -1702,7 +1758,9 @@ def _camo_solve_on_page(browser, page, current_url, sitekey, action, page_url, t
         s.style.cssText = 'position:fixed;left:20px;top:200px;z-index:2147483647;background:#ffe;font:12px monospace;padding:2px;max-width:400px;';
         (document.body || document.documentElement).appendChild(s);
     }""")
-    code = _CAMO_PAGE_SCRIPT.replace("__SITEKEY__", json.dumps(sitekey)).replace("__ACTION__", json.dumps(action or "api"))
+    code = _CAMO_PAGE_SCRIPT.replace("__SITEKEY__", json.dumps(sitekey)).replace(
+        "__ACTION__", json.dumps(action if action is not None else TURNSTILE_ACTION)
+    )
     page.evaluate(
         "(code) => { const s = document.createElement('script'); s.textContent = code; document.documentElement.appendChild(s); }",
         code,
@@ -1789,7 +1847,7 @@ def _camoufox_solve_token(sitekey: str, action: str = "api", host: str = "",
     with _CAMO_LOCK:
         for attempt in range(_CAMO_MAX_ATTEMPTS):
             fut = Future()
-            q.put((sitekey, action or "api", page, total, fut))
+            q.put((sitekey, action if action is not None else TURNSTILE_ACTION, page, total, fut))
             try:
                 tok, err = fut.result(timeout=total + 180)
             except Exception as exc:
@@ -1816,8 +1874,124 @@ def _camoufox_available() -> bool:
         return False
 
 
+def _patchright_available() -> bool:
+    try:
+        import importlib.util
+        return importlib.util.find_spec("patchright") is not None
+    except Exception:
+        return False
+
+
+class _PatchrightTurnstile:
+    """Giải Turnstile theo Theyka/Turnstile-Solver (GitHub ~1k★, MIT-style repo):
+    patchright (Chromium stealth) + Chrome thật, chèn widget vào đúng origin trang đích
+    bằng route fulfill rồi bấm checkbox, đọc input[name=cf-turnstile-response].
+    """
+
+    HTML = (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async></script>'
+        '</head><body><div class="cf-turnstile" data-sitekey="{sitekey}"{action}></div></body></html>'
+    )
+
+    def __init__(self, timeout: float = 60.0, headless: bool = False, hidden: bool = True):
+        self.timeout = float(timeout)
+        self.headless = bool(headless)
+        self.hidden = bool(hidden) and not self.headless
+        self.last_ms = 0.0
+        self.last_error = ""
+
+    def solve(self, sitekey: str, siteurl: str, action: str = "", proxy: str | None = None, timeout: float | None = None) -> str:
+        t0 = time.perf_counter()
+        self.last_error = ""
+        try:
+            from patchright.sync_api import sync_playwright
+        except ImportError as e:
+            raise RuntimeError("Chưa cài patchright — chạy: pip install patchright") from e
+
+        target = str(siteurl or "").strip()
+        if "://" not in target:
+            target = "https://" + target
+        if not target.endswith("/"):
+            target += "/"
+        action = action or ""
+        html = self.HTML.format(sitekey=sitekey, action=(f' data-action="{action}"' if action else ""))
+
+        args = ["--window-size=1280,900", "--mute-audio"]
+        if self.hidden:
+            args += ["--window-position=-32000,-32000", "--window-size=1280,900"]
+        launch_kw: dict = {"headless": self.headless, "args": args}
+        try:
+            if _find_chrome_exe():
+                launch_kw["channel"] = "chrome"
+        except Exception:
+            pass
+        if proxy:
+            try:
+                pu = urlparse(proxy if "://" in proxy else "http://" + proxy)
+                pcfg: dict = {"server": f"{pu.scheme}://{pu.hostname}" + (f":{pu.port}" if pu.port else "")}
+                if pu.username:
+                    pcfg["username"] = pu.username
+                if pu.password:
+                    pcfg["password"] = pu.password
+                launch_kw["proxy"] = pcfg
+            except Exception:
+                pass
+
+        t_total = float(timeout or self.timeout)
+        pw = browser = None
+        token = ""
+        try:
+            pw = sync_playwright().start()
+            browser = pw.chromium.launch(**launch_kw)
+            page = browser.new_page()
+            page.route(
+                target,
+                lambda route: route.fulfill(body=html, status=200, content_type="text/html; charset=utf-8"),
+            )
+            page.goto(target, timeout=max(15000, int(t_total * 1000)))
+            deadline = time.time() + t_total
+            attempt = 0
+            while time.time() < deadline:
+                if STOP.is_set():
+                    raise _Stopped("Đã dừng")
+                try:
+                    el = page.query_selector("[name=cf-turnstile-response]")
+                    if el:
+                        token = (el.get_attribute("value") or "").strip()
+                        if token:
+                            break
+                    if attempt % 3 == 0:
+                        try:
+                            page.click("//div[@class='cf-turnstile']", timeout=2500)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                attempt += 1
+                STOP.wait(0.6)
+            if not token:
+                raise RuntimeError("Hết thời gian, không lấy được token Turnstile (patchright)")
+            return token
+        except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
+            raise
+        finally:
+            self.last_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            try:
+                if browser is not None:
+                    browser.close()
+            except Exception:
+                pass
+            try:
+                if pw is not None:
+                    pw.stop()
+            except Exception:
+                pass
+
+
 class TurnstileSolver:
-    """Chọn backend giải Turnstile: CapMonster Cloud (có key) hoặc EzSolver local (Chrome thật)."""
+    """Chọn backend giải Turnstile: CapMonster / EzSolver / Camoufox / patchright (Theyka) / Chrome nodriver."""
 
     def __init__(
         self,
@@ -1837,6 +2011,8 @@ class TurnstileSolver:
         self.capmonster_key = (capmonster_key or "").strip()
         self.ezsolver_url = (ezsolver_url or "").strip().rstrip("/")
         self._local: _LocalEzTurnstile | None = None
+        self._gh: _PatchrightTurnstile | None = None
+        self.last_ms = 0.0
         self.requested_mode = (mode or "auto").strip().lower()
         self.backend = self._pick_backend(self.requested_mode)
 
@@ -1855,14 +2031,20 @@ class TurnstileSolver:
             if not self.ezsolver_url:
                 raise RuntimeError("--turnstile ez-service cần --ezsolver-url hoặc biến EZSOLVER_URL")
             return "ez-service"
-        # auto: ưu tiên key CapMonster nếu có, rồi EzSolver service đang chạy, còn lại là Chrome local
+        if mode in ("patchright", "theyka", "github"):
+            if not _patchright_available():
+                raise RuntimeError("--turnstile patchright cần: pip install patchright")
+            return "patchright"
+        # auto: ưu tiên key CapMonster nếu có, rồi EzSolver service đang chạy, Camoufox,
+        # patchright (Theyka/Turnstile-Solver) rồi mới tới Chrome nodriver local.
         if self.capmonster_key:
             return "capmonster"
         if self.ezsolver_url and self._ez_service_alive():
             return "ez-service"
-        # Camoufox local (nhúng trong file) thắng Chrome trên VPS này: Chrome bị Turnstile 600010.
         if _camoufox_available():
             return "camoufox"
+        if _patchright_available():
+            return "patchright"
         return "ez-local"
 
     def _ez_service_alive(self) -> bool:
@@ -1880,6 +2062,8 @@ class TurnstileSolver:
             return f"EzSolver local (Chrome/nodriver, {self.workers} cửa sổ ẩn)"
         if self.backend == "camoufox":
             return "Camoufox local (nhúng trong tik.py — Firefox anti-detect, browser ấm)"
+        if self.backend == "patchright":
+            return "Theyka/Turnstile-Solver (patchright + Chrome thật, chèn widget theo origin)"
         return {
             "off": "tắt",
             "capmonster": "CapMonster Cloud",
@@ -1891,13 +2075,32 @@ class TurnstileSolver:
             raise RuntimeError("Turnstile solver đang tắt (--turnstile off)")
         if not _is_turnstile_sitekey(sitekey):
             raise RuntimeError(f"sitekey Turnstile không hợp lệ: {sitekey!r}")
+        self.last_ms = 0.0
+        if self.backend == "patchright":
+            if self._gh is None:
+                self._gh = _PatchrightTurnstile(timeout=self.timeout, headless=self.headless, hidden=self.hidden)
+            try:
+                tok = self._gh.solve(sitekey, siteurl, action, proxy=proxy, timeout=self.timeout)
+            finally:
+                self.last_ms = float(getattr(self._gh, "last_ms", 0.0) or 0.0)
+            return tok
         if self.backend == "camoufox":
-            return self._solve_camoufox(sitekey, siteurl, action)
+            try:
+                return self._solve_camoufox(sitekey, siteurl, action)
+            finally:
+                self.last_ms = float(getattr(self, "_camo_last_ms", 0.0) or 0.0)
         if self.backend == "capmonster":
-            return self._solve_capmonster(sitekey, siteurl, action, proxy)
+            t0 = time.perf_counter()
+            try:
+                return self._solve_capmonster(sitekey, siteurl, action, proxy)
+            finally:
+                self.last_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         if self.backend == "ez-service":
             try:
-                return self._solve_ez_service(sitekey, siteurl)
+                t0 = time.perf_counter()
+                tok = self._solve_ez_service(sitekey, siteurl)
+                self.last_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                return tok
             except Exception:
                 if self.requested_mode != "auto":
                     raise
@@ -1907,10 +2110,14 @@ class TurnstileSolver:
             self._local = _LocalEzTurnstile(
                 timeout=self.timeout, headless=self.headless, hidden=self.hidden, workers=self.workers
             )
-        return self._local.solve(sitekey, siteurl, action, self.timeout)
+        t0 = time.perf_counter()
+        try:
+            return self._local.solve(sitekey, siteurl, action, self.timeout)
+        finally:
+            self.last_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
     def fetch_token(self, siteurl: str, timeout: float | None = None) -> dict | None:
-        if not self.enabled or self.backend in ("capmonster", "camoufox"):
+        if not self.enabled or self.backend in ("capmonster", "camoufox", "patchright"):
             return None
         if self.backend == "ez-service" and self.requested_mode != "auto":
             return None
@@ -1930,7 +2137,7 @@ class TurnstileSolver:
         referrer: str = "",
         timeout: float | None = None,
     ) -> dict | None:
-        if not self.enabled or self.backend in ("capmonster", "camoufox"):
+        if not self.enabled or self.backend in ("capmonster", "camoufox", "patchright"):
             return None
         if self.backend == "ez-service" and self.requested_mode != "auto":
             return None
@@ -1951,9 +2158,13 @@ class TurnstileSolver:
     def _solve_camoufox(self, sitekey: str, siteurl: str, action: str = TURNSTILE_ACTION) -> str:
         # Code local captcha (Camoufox) đã nhúng thẳng trong file này.
         host = urlparse(siteurl).netloc
-        return _camoufox_solve_token(
-            sitekey, action or TURNSTILE_ACTION, host=host, page_url=siteurl, timeout=self.timeout
-        )
+        t0 = time.perf_counter()
+        try:
+            return _camoufox_solve_token(
+                sitekey, action if action is not None else TURNSTILE_ACTION, host=host, page_url=siteurl, timeout=self.timeout
+            )
+        finally:
+            self._camo_last_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
     def _solve_ez_service(self, sitekey: str, siteurl: str) -> str:
         if not self.ezsolver_url:
@@ -3291,6 +3502,890 @@ class LeofameTik(Tik):
         )
 
 
+# ---------- provider gọi API trực tiếp (không qua /api/token của tikfollowers) ----------
+DESKTOP_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_DOMAIN_RE = re.compile(r"^(?:[a-z0-9-]+\.)+[a-z]{2,}$", re.I)
+
+
+class DirectProviderTik(Tik):
+    """Nền chung cho web/API TikTok mới: không lấy /api/token, header desktop, sleep dừng được."""
+
+    def __init__(
+        self,
+        provider: str,
+        base: str,
+        landings: dict[str, str],
+        proxies: list[str] | None = None,
+        pool: int = 32,
+        timeout: int = 25,
+        hc_solver: "TurnstileSolver | None" = None,
+    ):
+        super().__init__(
+            base=base,
+            proxies=proxies,
+            pool=pool,
+            timeout=timeout,
+            provider=provider,
+            landings=landings,
+            hc_solver=hc_solver,
+        )
+        for ep in self.endpoints:
+            for h in (
+                "content-type",
+                "x-requested-with",
+                "sec-ch-ua",
+                "sec-ch-ua-mobile",
+                "sec-ch-ua-platform",
+                "sec-fetch-dest",
+                "sec-fetch-mode",
+                "sec-fetch-site",
+            ):
+                ep.s.headers.pop(h, None)
+            ep.s.headers.update(
+                {
+                    "user-agent": DESKTOP_UA,
+                    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                    "accept-language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+                    "origin": self.base,
+                    "referer": self.base + self.landings.get("follow", "/"),
+                }
+            )
+
+    def token(self, bad: str | None = None) -> str:
+        return f"{self.provider}-direct"
+
+    def set_fallback_token(self, tok: str) -> None:
+        return None
+
+    def token_gate_until(self) -> float:
+        return 0.0
+
+    def _sleep(self, sec: float) -> None:
+        end = time.time() + max(0.0, float(sec))
+        while True:
+            if STOP.is_set():
+                raise _Stopped("Đã dừng")
+            left = end - time.time()
+            if left <= 0:
+                return
+            STOP.wait(min(1.0, left))
+
+    def _request(self, ep: Endpoint, method: str, url: str, **kw):
+        self._inc_req()
+        kw.setdefault("timeout", (6.0, max(12.0, float(self.timeout))))
+        try:
+            return ep.s.request(method, url, **kw)
+        except requests.RequestException as e:
+            raise RuntimeError(f"Lỗi mạng: {e}") from e
+
+    def _solve_captcha(self, ep: Endpoint, sitekey: str, page_url: str, action: str = "") -> str:
+        solver = self.hc_solver
+        self.last_captcha_ms = 0.0
+        if solver is None or not getattr(solver, "enabled", False):
+            self.last_error = "captcha: Turnstile solver đang tắt"
+            raise ApiError(
+                503,
+                {"code": "captcha_unavailable", "message": "Turnstile solver đang tắt"},
+                "Turnstile solver đang tắt",
+            )
+        t0 = time.perf_counter()
+        try:
+            tok = solver.solve(sitekey, page_url, action, proxy=ep.proxy)
+        except _Stopped:
+            raise
+        except Exception as e:
+            self.last_captcha_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            self.last_error = f"captcha: {type(e).__name__}: {e}"
+            raise ApiError(503, {"code": "captcha_failed", "message": f"Không giải được Turnstile: {e}"}, str(e))
+        self.last_captcha_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        self.last_error = ""
+        return tok
+
+    @staticmethod
+    def _username_of(raw_url: str) -> str:
+        _, s = split_entry_prefix(raw_url or "")
+        m = re.search(r"tiktok\.com/@([A-Za-z0-9_.]+)", s or "")
+        return m.group(1) if m else ""
+
+    @staticmethod
+    def _follow_target(username: str, raw_url: str = "") -> str:
+        name = (username or "").strip().lstrip("@")
+        if not name or "/" in name or _DOMAIN_RE.match(name):
+            name = DirectProviderTik._username_of(raw_url or username)
+        name = name.lstrip("@").strip()
+        if (
+            not name
+            or not re.match(r"^[A-Za-z0-9_.]{2,24}$", name)
+            or name.startswith(".")
+            or name.endswith(".")
+            or ".." in name
+        ):
+            raise ApiError(
+                400,
+                {"code": "invalid_target", "message": "Username TikTok không hợp lệ"},
+                "Username TikTok không hợp lệ",
+            )
+        return name
+
+    @staticmethod
+    def _video_url(username: str, aweme_id: str, raw_url: str = "") -> str:
+        raw = (raw_url or "").strip()
+        vid = str(aweme_id or video_id(raw) or "").strip()
+        uname = ""
+        cand = (username or "").strip().lstrip("@")
+        if cand and "/" not in cand and not _DOMAIN_RE.match(cand):
+            uname = cand
+        if not uname:
+            uname = DirectProviderTik._username_of(raw)
+        if vid:
+            stem = f"https://www.tiktok.com/@{uname}" if uname else "https://www.tiktok.com/@x"
+            return f"{stem}/{'photo' if '/photo/' in raw.lower() else 'video'}/{vid}"
+        low = raw.lower()
+        if low.startswith("http") and "tiktok.com" in low:
+            return raw
+        if re.match(r"^(?:vm|vt|m)\.tiktok\.com/", low):
+            return "https://" + raw
+        raise ApiError(
+            400,
+            {"code": "invalid_target", "message": "Thiếu link/ID video TikTok hợp lệ"},
+            "Thiếu link/ID video TikTok hợp lệ",
+        )
+
+
+class FreeApiTik(DirectProviderTik):
+    """TikyFree / MeFreeSocial: POST {api}/api/v1/free/claim (Turnstile) + poll /api/v1/free/status/{id}."""
+
+    SITEKEY = "0x4AAAAAACBqWUYkQDPI0VXf"
+    ACTION = "free_claim"
+    CFG = {
+        "follow": {"slug": "ucretsiz-tiktok-takipci", "qty": 10, "cooldown": 24 * 3600},
+        "like": {"slug": "ucretsiz-tiktok-begeni", "qty": 15, "cooldown": 6 * 3600},
+        "view": {"slug": "ucretsiz-tiktok-izlenme", "qty": 100, "cooldown": 6 * 3600},
+    }
+    KNOWN = ("register_for_bonus", "target_cooldown", "quota_exhausted", "rate_limited")
+
+    def __init__(
+        self,
+        provider: str,
+        api_base: str,
+        source: str,
+        proxies: list[str] | None = None,
+        pool: int = 32,
+        timeout: int = 25,
+        hc_solver: "TurnstileSolver | None" = None,
+    ):
+        meta = PROVIDERS[provider]
+        super().__init__(
+            provider,
+            meta["base"],
+            dict(meta["landings"]),
+            proxies=proxies,
+            pool=pool,
+            timeout=timeout,
+            hc_solver=hc_solver,
+        )
+        self.api_base = api_base.rstrip("/")
+        self.source = source
+
+    def _claim_error(self, r, d: dict | None) -> ApiError:
+        d = d if isinstance(d, dict) else {}
+        status = int(getattr(r, "status_code", 0) or 0)
+        raw_code = str(d.get("code") or "")
+        msg = str(
+            d.get("message")
+            or d.get("error")
+            or (getattr(r, "text", "") or "")[:160]
+            or f"HTTP {status}"
+        )
+        eff = (
+            raw_code
+            if raw_code in self.KNOWN
+            else "rate_limited"
+            if status == 429
+            else "captcha"
+            if status == 400
+            else "inactive"
+            if status == 404
+            else "disabled"
+            if status == 503
+            else "generic"
+        )
+        retry = as_epoch(d.get("nextAvailableUtc"))
+        if retry is None:
+            ch = d.get("cooldownHours")
+            if isinstance(ch, (int, float)) and ch > 0:
+                retry = time.time() + float(ch) * 3600.0
+        if retry is None:
+            try:
+                ra = float((getattr(r, "headers", {}) or {}).get("Retry-After") or 0)
+            except (TypeError, ValueError):
+                ra = 0.0
+            if ra > 0:
+                retry = time.time() + ra
+        if eff in ("rate_limited", "target_cooldown", "quota_exhausted", "register_for_bonus"):
+            return ApiError(
+                429,
+                {"code": "cooldown", "message": msg, "retry_at": retry or (time.time() + 6 * 3600)},
+                msg,
+            )
+        if eff == "disabled":
+            return ApiError(503, {"code": "disabled", "message": msg}, msg)
+        if eff in ("captcha", "inactive"):
+            return ApiError(400, {"code": eff, "message": msg}, msg)
+        return ApiError(400, {"code": "free_claim_error", "message": msg}, msg)
+
+    def _poll_claim(self, ep: Endpoint, claim_id: str) -> None:
+        url = f"{self.api_base}/api/v1/free/status/{quote(str(claim_id), safe='')}"
+        headers = {"accept": "application/json", "referer": self.base + "/", "origin": self.base}
+        for i in range(12):
+            if i:
+                self._sleep(1.5)
+            try:
+                r = self._request(ep, "GET", url, headers=headers)
+            except _Stopped:
+                raise
+            except Exception:
+                continue
+            if not r.ok:
+                continue
+            try:
+                d = r.json()
+            except ValueError:
+                continue
+            if not isinstance(d, dict):
+                continue
+            st = str(d.get("status") or "").lower()
+            if st in ("submitted", "completed"):
+                return
+            if st == "failed":
+                ec = str(d.get("errorCode") or d.get("error_code") or "failed")
+                msg = f"Claim thất bại: {ec}"
+                raise ApiError(400, {"code": "claim_failed", "message": msg}, msg)
+
+    def _claim(self, kind: str, target: str) -> dict:
+        cfg = self.CFG[kind]
+        ep = self._pick_endpoint()
+        page_url = self.base + self.landings[kind]
+        token = self._solve_captcha(ep, self.SITEKEY, page_url, self.ACTION)
+        url = self.api_base + "/api/v1/free/claim"
+        r = self._request(
+            ep,
+            "POST",
+            url,
+            json={"slug": cfg["slug"], "target": target, "captchaToken": token, "source": self.source},
+            headers={
+                "content-type": "application/json",
+                "accept": "application/json",
+                "origin": self.base,
+                "referer": page_url,
+            },
+            timeout=(8.0, 30.0),
+        )
+        try:
+            data = r.json()
+        except ValueError:
+            data = None
+        if not r.ok:
+            raise self._claim_error(r, data if isinstance(data, dict) else None)
+        data = data if isinstance(data, dict) else {}
+        claim_id = str(data.get("id") or "")
+        if claim_id:
+            self._poll_claim(ep, claim_id)
+        return {
+            "status": "success",
+            "delivery": {"amount": cfg["qty"]},
+            "next_at": time.time() + cfg["cooldown"],
+        }
+
+    def send_follow(self, username: str, amount: int = 0) -> dict:
+        return self._claim("follow", self._follow_target(username))
+
+    def send_video(self, kind: str, username: str, aweme_id: str, amount: int = 0, raw_url: str = "") -> dict:
+        if kind not in ("like", "view"):
+            raise ApiError(400, {"code": "unsupported", "message": "FreeApiTik chỉ hỗ trợ like/view cho video"})
+        return self._claim(kind, self._video_url(username, aweme_id, raw_url))
+
+
+class FameVisoTik(DirectProviderTik):
+    """FameViso: form PHP (csrf + Turnstile) → tasks (start/complete) → countdown → final_submit."""
+
+    SITEKEY = "0x4AAAAAACNSySbOlCbD83B0"
+    QTY = {"follow": 15, "like": 15, "view": 280}
+    SERVICES = {"follow": "7784000", "like": "10787000", "view": "10774000"}
+
+    def __init__(
+        self,
+        proxies: list[str] | None = None,
+        pool: int = 32,
+        timeout: int = 25,
+        hc_solver: "TurnstileSolver | None" = None,
+    ):
+        meta = PROVIDERS["fameviso"]
+        super().__init__(
+            "fameviso",
+            meta["base"],
+            dict(meta["landings"]),
+            proxies=proxies,
+            pool=pool,
+            timeout=timeout,
+            hc_solver=hc_solver,
+        )
+
+    def _ajax_headers(self, page_url: str) -> dict[str, str]:
+        return {
+            "x-requested-with": "XMLHttpRequest",
+            "accept": "application/json, text/javascript, */*; q=0.01",
+            "accept-language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+            "origin": self.base,
+            "referer": page_url,
+        }
+
+    @staticmethod
+    def _browser_info() -> str:
+        rnd = "".join(random.choice("0123456789abcdefghijklmnopqrstuvwxyz") for _ in range(9))
+        fp = f"fp_{int(time.time() * 1000)}_{rnd}"
+        app_ver = DESKTOP_UA.split("Mozilla/", 1)[-1]
+        return (
+            f"Fingerprint: {fp} | Browser CodeName: Mozilla | Browser Name: Netscape | "
+            f"Browser Version: {app_ver} | Cookies Enabled: true | Platform: Win32 | "
+            f"User-agent header: {DESKTOP_UA}"
+        )
+
+    def _load_form(self, ep: Endpoint, kind: str, page_url: str) -> dict:
+        r = self._request(
+            ep,
+            "GET",
+            page_url,
+            headers={
+                "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "referer": self.base + "/",
+            },
+        )
+        if not r.ok:
+            raise ApiError(
+                503 if r.status_code >= 500 else 400,
+                {"code": "landing_error", "message": f"FameViso landing HTTP {r.status_code}"},
+                f"HTTP {r.status_code}",
+            )
+        h = r.text or ""
+        m_csrf = re.search(r'name=["\']csrf_token["\'][^>]*value=["\']([^"\']+)', h)
+        m_serv = re.search(r'name=["\']service["\'][^>]*value=["\']([^"\']+)', h)
+        action = ""
+        for ftag in re.findall(r"<form\b[^>]*>", h, re.I):
+            if "free-views-form" in ftag or "submitForm" in ftag:
+                ma = re.search(r'action=["\']([^"\']+)["\']', ftag)
+                if ma:
+                    action = ma.group(1)
+                    break
+        if not action:
+            action = f"/themes/vision/part/{str(self.landings[kind]).strip('/')}/submitForm.php"
+        if action.startswith("/"):
+            action = self.base + action
+        cfg: dict = {}
+        m_cfg = re.search(r"window\.FreeViewsConfig\s*=\s*(\{.*?\})\s*;", h, re.S)
+        if m_cfg:
+            try:
+                parsed = json.loads(m_cfg.group(1))
+                if isinstance(parsed, dict):
+                    cfg = parsed
+            except ValueError:
+                cfg = {}
+        csrf = m_csrf.group(1) if m_csrf else ""
+        if not csrf:
+            raise ApiError(400, {"code": "fameviso_form", "message": "Không đọc được csrf_token"}, "Không đọc được csrf_token")
+        service = (m_serv.group(1) if m_serv else "") or self.SERVICES[kind]
+        return {"action": action, "csrf": csrf, "service": service, "cfg": cfg}
+
+    def _fv_post_raw(self, ep: Endpoint, action_url: str, fields: dict, page_url: str) -> tuple[int, dict]:
+        r = self._request(
+            ep,
+            "POST",
+            action_url,
+            files={str(k): (None, str(v)) for k, v in fields.items()},
+            headers=self._ajax_headers(page_url),
+            timeout=(8.0, 35.0),
+        )
+        try:
+            d = r.json()
+        except ValueError:
+            d = {}
+        if not isinstance(d, dict):
+            d = {}
+        return int(r.status_code or 0), d
+
+    def _fv_error(self, d: dict, http_status: int = 200) -> None:
+        code = str(d.get("error_code") or "")
+        msg = str(d.get("message") or "")
+        raw = f"{code} {msg}".lower()
+        if code in ("TURNSTILE_EMPTY", "TURNSTILE_FAILED") or "turnstile" in raw or "captcha" in raw:
+            raise ApiError(400, {"code": "captcha_failed", "message": msg or code or "Turnstile thất bại"}, msg or code)
+        if code == "REMOTE_API_ERROR" or msg == "REMOTE_API_ERROR":
+            raise ApiError(503, {"code": "remote_api_error", "message": msg or code}, msg or code)
+        if any(w in raw for w in ("wait", "limit", "cooldown", "too many", "later", "already", "hours")):
+            wait_s = _parse_wait_seconds(msg or code, 24 * 3600.0)
+            raise ApiError(429, {"code": "cooldown", "message": msg or code, "retry_at": time.time() + wait_s}, msg or code)
+        if any(w in raw for w in ("invalid", "private", "not found", "not_found", "unavailable", "not available", "unable")):
+            raise ApiError(400, {"code": "invalid_target", "message": msg or code}, msg or code)
+        status = 503 if http_status >= 500 else 400
+        raise ApiError(status, {"code": "fameviso_error", "message": msg or code or f"HTTP {http_status}"}, msg or code)
+
+    def _run_tasks(self, ep: Endpoint, action_url: str, fields: dict, seq: list[dict], wait_s: float, page_url: str) -> None:
+        for task in seq:
+            tid = str(task.get("id") or "")
+            payload = {
+                "action_type": "start_task",
+                "task_id": tid,
+                "request_token": str(fields.get("request_token") or ""),
+                "photoLink": str(fields.get("photoLink") or ""),
+                "service": str(fields.get("service") or ""),
+                "viewsQuantity": str(fields.get("viewsQuantity") or ""),
+            }
+            try:
+                self._fv_post_raw(ep, action_url, payload, page_url)
+            except _Stopped:
+                raise
+            except Exception:
+                pass
+            self._sleep(max(1.0, wait_s))
+            payload["action_type"] = "complete_task"
+            for _ in range(4):
+                st_code, d = self._fv_post_raw(ep, action_url, payload, page_url)
+                st = str(d.get("status") or "").lower()
+                if st == "task_completed":
+                    break
+                if st == "wait_task":
+                    try:
+                        rem = float(d.get("remaining") or wait_s)
+                    except (TypeError, ValueError):
+                        rem = wait_s
+                    self._sleep(max(1.0, min(rem, 180.0)))
+                    continue
+                if d:
+                    self._fv_error(d, st_code)
+                raise ApiError(
+                    503 if st_code >= 500 else 400,
+                    {"code": "fameviso_task", "message": f"complete_task HTTP {st_code}"},
+                    f"HTTP {st_code}",
+                )
+
+    def _submit(self, kind: str, target: str) -> dict:
+        ep = self._pick_endpoint()
+        page_url = self.base + self.landings[kind]
+        info = self._load_form(ep, kind, page_url)
+        token = self._solve_captcha(ep, self.SITEKEY, page_url, "")
+        fields = {
+            "csrf_token": info["csrf"],
+            "service": info["service"],
+            "photoLink": target,
+            "cf-turnstile-response": token,
+            "extended_user_agent": self._browser_info(),
+        }
+        cfg = info["cfg"]
+        action_url = info["action"]
+        fields["action_type"] = "initial_request"
+        status, d = self._fv_post_raw(ep, action_url, fields, page_url)
+        if status >= 400 and not d:
+            raise ApiError(
+                503 if status >= 500 else 400,
+                {"code": "fameviso_http", "message": f"HTTP {status}"},
+                f"HTTP {status}",
+            )
+        if d.get("request_token"):
+            fields["request_token"] = str(d["request_token"])
+        st = str(d.get("status") or "").lower()
+        if st == "tasks":
+            tasks = d.get("tasks") if isinstance(d.get("tasks"), list) else []
+            wait_s = float(d.get("wait_seconds") or cfg.get("taskWaitSeconds") or 30)
+            max_n = int(d.get("max_tasks_before_start") or cfg.get("maxTasksBeforeStart") or 4)
+            seq = [t for t in tasks[: max(1, max_n)] if isinstance(t, dict) and str(t.get("id") or "")]
+            if seq:
+                self._run_tasks(ep, action_url, fields, seq, wait_s, page_url)
+            self._sleep(1.0)
+        elif st == "wait":
+            rem = d.get("remainingTime") or d.get("remaining_time") or 0
+            try:
+                rem_s = float(rem)
+            except (TypeError, ValueError):
+                rem_s = 0.0
+            if rem_s <= 0:
+                rem_s = _parse_wait_seconds(str(d.get("message") or ""), 24 * 3600.0)
+            msg = str(d.get("message") or "FameViso cooldown")
+            raise ApiError(429, {"code": "cooldown", "message": msg, "retry_at": time.time() + rem_s}, msg)
+        elif st == "proceed":
+            pass
+        else:
+            self._fv_error(d, status)
+        self._sleep(max(0.0, float(cfg.get("countdownSeconds") or 25)))
+        fields["action_type"] = "final_submit"
+        status2, d2 = self._fv_post_raw(ep, action_url, fields, page_url)
+        if str(d2.get("status") or "").lower() == "success":
+            return {
+                "status": "success",
+                "delivery": {"amount": self.QTY[kind]},
+                "next_at": time.time() + 24 * 3600,
+            }
+        if status2 >= 400 and not d2:
+            raise ApiError(
+                503 if status2 >= 500 else 400,
+                {"code": "fameviso_http", "message": f"HTTP {status2}"},
+                f"HTTP {status2}",
+            )
+        self._fv_error(d2, status2)
+        raise ApiError(400, {"code": "fameviso_error", "message": "FameViso từ chối final_submit"}, "FameViso từ chối")
+
+    def send_follow(self, username: str, amount: int = 0) -> dict:
+        return self._submit("follow", self._follow_target(username))
+
+    def send_video(self, kind: str, username: str, aweme_id: str, amount: int = 0, raw_url: str = "") -> dict:
+        if kind not in ("like", "view"):
+            raise ApiError(400, {"code": "unsupported", "message": "FameViso chỉ hỗ trợ like/view cho video"})
+        return self._submit(kind, self._video_url(username, aweme_id, raw_url))
+
+
+class NaizopTik(DirectProviderTik):
+    """Naizop: POST rmaxsolutions.com:3000/api/freetools JSON (10/10/100 mỗi 12 giờ)."""
+
+    API = "https://rmaxsolutions.com:3000/api/freetools"
+    SERVICE = {"follow": "tkfollowers", "like": "tklikes", "view": "tkviews"}
+    QTY = {"follow": 10, "like": 10, "view": 100}
+
+    def __init__(
+        self,
+        proxies: list[str] | None = None,
+        pool: int = 32,
+        timeout: int = 25,
+        hc_solver: "TurnstileSolver | None" = None,
+    ):
+        meta = PROVIDERS["naizop"]
+        super().__init__(
+            "naizop",
+            meta["base"],
+            dict(meta["landings"]),
+            proxies=proxies,
+            pool=pool,
+            timeout=timeout,
+            hc_solver=hc_solver,
+        )
+
+    def _order(self, kind: str, target: str) -> dict:
+        ep = self._pick_endpoint()
+        landing = self.base + self.landings[kind]
+        body = {"username": target, "serviceType": self.SERVICE[kind], "panelUser": "", "userIp": ""}
+        r = self._request(
+            ep,
+            "POST",
+            self.API,
+            json=body,
+            headers={
+                "content-type": "application/json",
+                "accept": "application/json, text/plain, */*",
+                "origin": self.base,
+                "referer": landing,
+            },
+            timeout=(8.0, 30.0),
+        )
+        try:
+            d = r.json()
+        except ValueError:
+            d = None
+        d = d if isinstance(d, dict) else {}
+        data = d.get("data") if isinstance(d.get("data"), dict) else {}
+        if r.ok and d.get("success") and data.get("order") is not None:
+            return {
+                "status": "success",
+                "delivery": {"amount": self.QTY[kind]},
+                "next_at": time.time() + 12 * 3600,
+            }
+        msg = str(d.get("message") or d.get("error") or (r.text or "")[:160] or f"HTTP {r.status_code}")
+        low = msg.lower()
+        if r.status_code == 429 or any(
+            w in low for w in ("limit", "wait", "cooldown", "too many", "already", "12 hours", "later")
+        ):
+            raise ApiError(
+                429,
+                {"code": "cooldown", "message": msg, "retry_at": time.time() + 12 * 3600},
+                msg,
+            )
+        if r.status_code >= 500:
+            raise ApiError(503, {"code": "naizop_error", "message": msg}, msg)
+        if any(w in low for w in ("not found", "private", "invalid", "username", "not exist", "unavailable")):
+            raise ApiError(400, {"code": "invalid_target", "message": msg}, msg)
+        raise ApiError(400, {"code": "naizop_error", "message": msg}, msg)
+
+    def send_follow(self, username: str, amount: int = 0) -> dict:
+        return self._order("follow", self._follow_target(username))
+
+    def send_video(self, kind: str, username: str, aweme_id: str, amount: int = 0, raw_url: str = "") -> dict:
+        if kind not in ("like", "view"):
+            raise ApiError(400, {"code": "unsupported", "message": "Naizop chỉ hỗ trợ like/view cho video"})
+        return self._order(kind, self._video_url(username, aweme_id, raw_url))
+
+
+class SiteFameTik(DirectProviderTik):
+    """SiteFame: POST /restapi/order/v1/free form {url} (10 mỗi 12 giờ)."""
+
+    API = "https://sitefame.com/restapi/order/v1/free"
+    QTY = {"follow": 10, "like": 10, "view": 10}
+
+    def __init__(
+        self,
+        proxies: list[str] | None = None,
+        pool: int = 32,
+        timeout: int = 25,
+        hc_solver: "TurnstileSolver | None" = None,
+    ):
+        meta = PROVIDERS["sitefame"]
+        super().__init__(
+            "sitefame",
+            meta["base"],
+            dict(meta["landings"]),
+            proxies=proxies,
+            pool=pool,
+            timeout=timeout,
+            hc_solver=hc_solver,
+        )
+
+    def _order(self, kind: str, link: str) -> dict:
+        ep = self._pick_endpoint()
+        landing = self.base + self.landings[kind]
+        r = self._request(
+            ep,
+            "POST",
+            self.API,
+            data={"url": link},
+            headers={
+                "x-requested-with": "XMLHttpRequest",
+                "accept": "application/json, text/javascript, */*; q=0.01",
+                "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "origin": self.base,
+                "referer": landing,
+            },
+            timeout=(8.0, 30.0),
+        )
+        try:
+            d = r.json()
+        except ValueError:
+            d = None
+        d = d if isinstance(d, dict) else {}
+        if r.ok and d.get("success") is True:
+            return {
+                "status": "success",
+                "delivery": {"amount": self.QTY[kind]},
+                "next_at": time.time() + 24 * 3600,
+            }
+        msg = str(d.get("message") or d.get("error") or (r.text or "")[:200] or f"HTTP {r.status_code}")
+        low = msg.lower()
+        if r.status_code == 429 or any(
+            w in low for w in ("reached the limit", "limit", "wait", "cooldown", "too many", "already", "12 hours")
+        ):
+            raise ApiError(
+                429,
+                {"code": "cooldown", "message": msg, "retry_at": time.time() + 12 * 3600},
+                msg,
+            )
+        if r.status_code >= 500:
+            raise ApiError(503, {"code": "sitefame_error", "message": msg}, msg)
+        if any(w in low for w in ("invalid", "not found", "private", "username", "enter your", "unavailable")):
+            raise ApiError(400, {"code": "invalid_target", "message": msg}, msg)
+        raise ApiError(400, {"code": "sitefame_error", "message": msg}, msg)
+
+    def send_follow(self, username: str, amount: int = 0) -> dict:
+        uname = self._follow_target(username)
+        return self._order("follow", f"https://www.tiktok.com/@{uname}")
+
+    def send_video(self, kind: str, username: str, aweme_id: str, amount: int = 0, raw_url: str = "") -> dict:
+        if kind not in ("like", "view"):
+            raise ApiError(400, {"code": "unsupported", "message": "SiteFame chỉ hỗ trợ like/view cho video"})
+        return self._order(kind, self._video_url(username, aweme_id, raw_url))
+
+
+class HeyFreeTik(DirectProviderTik):
+    """HeyFreeFollowers: admin-ajax dupe_check + submit_order (username, qty min..max, cooldown 12h)."""
+
+    def __init__(
+        self,
+        proxies: list[str] | None = None,
+        pool: int = 32,
+        timeout: int = 25,
+        hc_solver: "TurnstileSolver | None" = None,
+    ):
+        meta = PROVIDERS["heyfreefollowers"]
+        super().__init__(
+            "heyfreefollowers",
+            meta["base"],
+            dict(meta["landings"]),
+            proxies=proxies,
+            pool=pool,
+            timeout=timeout,
+            hc_solver=hc_solver,
+        )
+
+    @staticmethod
+    def _base36_js_hash(raw: str) -> str:
+        h = 0
+        for ch in raw:
+            h = ((h << 5) - h + ord(ch)) & 0xFFFFFFFF
+        if h >= 0x80000000:
+            h -= 0x100000000
+        v = abs(h)
+        if v == 0:
+            return "0"
+        digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+        out = ""
+        while v:
+            out = digits[v % 36] + out
+            v //= 36
+        return out
+
+    def _fp(self) -> str:
+        raw = "|".join([DESKTOP_UA, "vi-VN", "1920x1080", "24", "-420", "data:image/png;base64,c21tLWZw"])
+        return self._base36_js_hash(raw)
+
+    def _load_panel(self, ep: Endpoint, page_url: str) -> dict:
+        r = self._request(
+            ep,
+            "GET",
+            page_url,
+            headers={
+                "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "referer": self.base + "/",
+            },
+        )
+        if not r.ok:
+            raise ApiError(
+                503 if r.status_code >= 500 else 400,
+                {"code": "landing_error", "message": f"HeyFree landing HTTP {r.status_code}"},
+                f"HTTP {r.status_code}",
+            )
+        h = r.text or ""
+        m = re.search(r"var\s+smm_panel_ajax\s*=\s*(\{.*?\})\s*;", h, re.S)
+        if not m:
+            raise ApiError(400, {"code": "heyfree_parse", "message": "Không đọc được smm_panel_ajax"}, "Không đọc được smm_panel_ajax")
+        try:
+            cfg = json.loads(m.group(1))
+        except ValueError as e:
+            raise ApiError(400, {"code": "heyfree_parse", "message": f"JSON smm_panel_ajax lỗi: {e}"}, str(e))
+        cfg = cfg if isinstance(cfg, dict) else {}
+        ajax_url = str(cfg.get("ajax_url") or "").strip()
+        nonce = str(cfg.get("nonce") or "").strip()
+        service, smin, smax = "", 0, 0
+        sel = re.search(r'<select[^>]*id=["\']smm-service["\'][^>]*>(.*?)</select>', h, re.S | re.I)
+        if sel:
+            tags = re.findall(r"<option\b[^>]*>", sel.group(1), re.I)
+            pick = next((tg for tg in tags if "selected" in tg.lower()), tags[0] if tags else "")
+            if pick:
+                mv = re.search(r'value=["\'](\d+)["\']', pick)
+                mn = re.search(r'data-min=["\'](\d+)["\']', pick)
+                mx = re.search(r'data-max=["\'](\d+)["\']', pick)
+                service = mv.group(1) if mv else ""
+                smin = int(mn.group(1)) if mn else 0
+                smax = int(mx.group(1)) if mx else 0
+        if not (ajax_url and nonce and service):
+            raise ApiError(400, {"code": "heyfree_parse", "message": "Thiếu ajax_url/nonce/service"}, "Thiếu ajax_url/nonce/service")
+        return {
+            "ajax_url": ajax_url,
+            "nonce": nonce,
+            "service": service,
+            "min": smin or 1,
+            "max": smax or (smin or 1),
+            "cooldown": float(cfg.get("cooldown") or 12),
+        }
+
+    def _hf_post(self, ep: Endpoint, ajax_url: str, fields: dict, page_url: str) -> dict:
+        r = self._request(
+            ep,
+            "POST",
+            ajax_url,
+            files={str(k): (None, str(v)) for k, v in fields.items()},
+            headers={
+                "x-requested-with": "XMLHttpRequest",
+                "accept": "application/json, text/javascript, */*; q=0.01",
+                "origin": self.base,
+                "referer": page_url,
+            },
+        )
+        if r.status_code == 429:
+            raise ApiError(
+                429,
+                {"code": "cooldown", "message": "HTTP 429", "retry_at": time.time() + 12 * 3600},
+                "HTTP 429",
+            )
+        if r.status_code >= 500:
+            raise ApiError(503, {"code": "heyfree_http", "message": (r.text or "")[:160] or f"HTTP {r.status_code}"}, "")
+        try:
+            d = r.json()
+        except ValueError:
+            raise ApiError(400, {"code": "heyfree_bad_response", "message": (r.text or "")[:160] or "Không phải JSON"}, "")
+        return d if isinstance(d, dict) else {}
+
+    def _heyfree_fail(self, msg: str, cooldown_s: float) -> None:
+        low = (msg or "").lower()
+        if any(w in low for w in ("not enough funds", "balance", "insufficient")):
+            raise ApiError(503, {"code": "provider_out_of_funds", "message": msg or "Provider out of funds"}, msg or "")
+        if any(w in low for w in ("wait", "limit", "cooldown", "already", "duplicate", "hours", "another order")):
+            raise ApiError(
+                429,
+                {"code": "cooldown", "message": msg or "Cooldown", "retry_at": time.time() + max(cooldown_s, 60.0)},
+                msg or "Cooldown",
+            )
+        raise ApiError(400, {"code": "heyfree_error", "message": msg or "HeyFree từ chối"}, msg or "HeyFree từ chối")
+
+    def _order(self, kind: str, target: str, amount: int = 0) -> dict:
+        ep = self._pick_endpoint()
+        page_url = self.base + self.landings[kind]
+        p = self._load_panel(ep, page_url)
+        lo, hi = int(p["min"]), int(p["max"])
+        qty = max(lo, min(hi, int(amount))) if int(amount or 0) > 0 else lo
+        fp = self._fp()
+        cooldown_s = float(p.get("cooldown") or 12) * 3600.0
+        d1 = self._hf_post(
+            ep,
+            p["ajax_url"],
+            {
+                "action": "smm_panel_dupe_check",
+                "nonce": p["nonce"],
+                "service": p["service"],
+                "link": target,
+                "fp": fp,
+            },
+            page_url,
+        )
+        if not d1.get("success"):
+            dd = d1.get("data") if isinstance(d1.get("data"), dict) else {}
+            msg = str(dd.get("message") or d1.get("message") or "Duplicate order detected.")
+            self._heyfree_fail(msg, cooldown_s)
+        d2 = self._hf_post(
+            ep,
+            p["ajax_url"],
+            {
+                "action": "smm_panel_submit_order",
+                "nonce": p["nonce"],
+                "service": p["service"],
+                "link": target,
+                "quantity": str(qty),
+                "fp": fp,
+            },
+            page_url,
+        )
+        if d2.get("success"):
+            return {"status": "success", "delivery": {"amount": qty}, "next_at": time.time() + cooldown_s}
+        dd2 = d2.get("data") if isinstance(d2.get("data"), dict) else {}
+        msg2 = str(dd2.get("message") or d2.get("message") or "HeyFree từ chối")
+        self._heyfree_fail(msg2, cooldown_s)
+        raise ApiError(400, {"code": "heyfree_error", "message": msg2}, msg2)
+
+    def send_follow(self, username: str, amount: int = 0) -> dict:
+        return self._order("follow", self._follow_target(username), amount)
+
+    def send_video(self, kind: str, username: str, aweme_id: str, amount: int = 0, raw_url: str = "") -> dict:
+        if kind not in ("like", "view"):
+            raise ApiError(400, {"code": "unsupported", "message": "HeyFree chỉ hỗ trợ like/view cho video"})
+        return self._order(kind, self._follow_target(username, raw_url), amount)
+
+
 # ---------- trạng thái & đọc đầu vào ----------
 SAVE_FIELDS = (
     "target_id",
@@ -3523,6 +4618,12 @@ def new_task(raw: str, opts, saved: dict, provider: str = "tikfollowers", kind_o
             "look_tries": int(shared.get("look_tries") or 0),
             "phase": "init",
             "wait_reason": "",
+            "api_ms_last": float(st.get("api_ms_last") or 0.0),
+            "api_ms_total": float(st.get("api_ms_total") or 0.0),
+            "captcha_ms_last": float(st.get("captcha_ms_last") or 0.0),
+            "delay_s_last": float(st.get("delay_s_last") or 0.0),
+            "delay_s_total": float(st.get("delay_s_total") or 0.0),
+            "last_error": str(st.get("last_error") or ""),
         }
     if t["base_fl"] is None:
         t["real_total"] = 0
@@ -3757,6 +4858,16 @@ def build_dashboard(clients: dict[str, Tik], opts) -> Group:
     stats.append(s_sep, style="dim")
     stats.append("R:" if narrow else "Req: ", style="dim")
     stats.append(f"{total_req}", style="white")
+    send_samples = [float(t.get("api_ms_last") or 0.0) for t in tasks if t.get("api_ms_last")]
+    if send_samples:
+        stats.append(s_sep, style="dim")
+        stats.append("Gửi:" if narrow else "Gửi TB: ", style="dim")
+        stats.append(f"{sum(send_samples) / len(send_samples):.0f}ms", style="white")
+    err_now = sum(1 for t in tasks if t.get("last_error"))
+    if err_now:
+        stats.append(s_sep, style="dim")
+        stats.append("Lỗi: ", style="dim")
+        stats.append(f"{err_now}", style="bold red")
 
     header_items = [header, stats]
     pause_lines = 0
@@ -4225,12 +5336,18 @@ def send_one(cli: Tik, t: dict, opts) -> None:
                 except Exception:
                     pass
         pre_snapshot = t["cur_fl"] if t["cur_fl"] is not None else t["base_fl"]
+        api_t0 = time.perf_counter()
         try:
             if kind == "follow":
                 resp = cli.send_follow(t["username"], opts.amount)
             else:
                 resp = cli.send_video(unit, t["username"], t["aweme_id"], opts.amount, raw_url=t["raw"])
         except ApiError as e:
+            t["api_ms_last"] = round((time.perf_counter() - api_t0) * 1000.0, 1)
+            t["captcha_ms_last"] = round(float(getattr(cli, "last_captcha_ms", 0.0) or 0.0), 1)
+            t["last_error"] = (
+                f"send[{e.status}{('/' + e.code) if e.code else ''}]: {e.message}"
+            )[:200]
             t["last_api"] = 0
             t["last_real"] = 0
             if e.daily:
@@ -4274,11 +5391,13 @@ def send_one(cli: Tik, t: dict, opts) -> None:
                 t["note"] = f"HTTP {e.status} (lần {t['err_streak']})"
                 defer(t, time.time() + backoff, False, f"Lỗi {e.status}, thử lại sau {human(backoff)}")
                 say(
-                    f"{label}: lỗi server {e.status} {e.code or '-'} {e.message} (chờ {human(backoff)}, lần {t['err_streak']})",
+                    f"{label}: [send] lỗi server {e.status} {e.code or '-'} {e.message} (chờ {human(backoff)}, lần {t['err_streak']})",
                     "warn",
                 )
             return
         except Exception as e:
+            t["api_ms_last"] = round((time.perf_counter() - api_t0) * 1000.0, 1)
+            t["captcha_ms_last"] = round(float(getattr(cli, "last_captcha_ms", 0.0) or 0.0), 1)
             t["last_api"] = 0
             t["last_real"] = 0
             msg_low = str(e).lower()
@@ -4295,6 +5414,8 @@ def send_one(cli: Tik, t: dict, opts) -> None:
                 )
             )
             is_net_timeout = any(k in msg_low for k in ("lỗi mạng", "timed out", "timeout", "connection", "reset", "eof"))
+            err_stage = "token" if is_token_gate else ("network" if is_net_timeout else "send")
+            t["last_error"] = f"{err_stage}: {type(e).__name__}: {e}"[:200]
             if is_token_gate:
                 now_t = time.time()
                 gate_fn = getattr(cli, "token_gate_until", None)
@@ -4344,16 +5465,22 @@ def send_one(cli: Tik, t: dict, opts) -> None:
                 else:
                     wait_sec = min(300.0, 20.0 * t["tries"]) + random.uniform(2, 8)
                     defer(t, time.time() + wait_sec, False, "Thử lại")
-                    say(f"{label}: lỗi {e} (chờ {human(wait_sec)})", "warn")
+                    say(f"{label}: [{t['last_error'][:10]}] lỗi {e} (chờ {human(wait_sec)})", "warn")
             return
     finally:
         if sem:
             sem.release()
 
+    send_ms = (time.perf_counter() - api_t0) * 1000.0
+    t["api_ms_last"] = round(send_ms, 1)
+    t["api_ms_total"] = round(float(t.get("api_ms_total") or 0.0) + send_ms, 1)
+    t["captcha_ms_last"] = round(float(getattr(cli, "last_captcha_ms", 0.0) or 0.0), 1)
+    t["last_error"] = ""
     _reset_503_breaker(cli.provider, kind)
     t["err_streak"] = 0
     limit_kind = _classify_body_limit(resp)
     if limit_kind == "daily":
+        t["last_error"] = f"send[limit:daily]: {resp.get('message') or resp.get('code') or 'hết lượt hôm nay'}"[:200]
         t["last_api"] = 0
         t["last_real"] = 0
         wake = as_epoch(resp.get("retry_at") or resp.get("next_at")) or next_midnight()
@@ -4362,6 +5489,7 @@ def send_one(cli: Tik, t: dict, opts) -> None:
         defer(t, wake, True, f"{cli.provider_name} ({kind.upper()}) hết lượt hôm nay")
         return
     if limit_kind == "cooldown":
+        t["last_error"] = f"send[limit:cooldown]: {resp.get('message') or resp.get('code') or 'server cooldown'}"[:200]
         t["last_api"] = 0
         t["last_real"] = 0
         wake = (as_epoch(resp.get("retry_at") or resp.get("next_at")) or (time.time() + opts.cooldown)) + jitter(
@@ -4374,6 +5502,7 @@ def send_one(cli: Tik, t: dict, opts) -> None:
 
     confirmed, gave = _is_confirmed_delivery(resp)
     if not confirmed:
+        t["last_error"] = "verify: phản hồi chưa xác nhận giao thật"
         t["last_api"] = 0
         t["last_real"] = 0
         t["note"] = "Chưa xác nhận"
@@ -4401,7 +5530,12 @@ def send_one(cli: Tik, t: dict, opts) -> None:
     else:
         t["verify_at"] = min(wake - 2.0, time.time() + 18.0) if (wake - time.time()) > 22.0 else 0.0
         t["recheck_at"] = min(wake - 5.0, time.time() + 75.0) if (wake - time.time()) > 85.0 else 0.0
-    say(f"{label}: API báo +{gave} — chờ đo số thật rồi nghỉ tới {clock(wake)}", "ok")
+    say(
+        f"{label}: API báo +{gave} — gửi {t['api_ms_last']:.0f}ms"
+        + (f" (captcha {t['captcha_ms_last']:.0f}ms)" if t.get("captcha_ms_last") else "")
+        + f", chờ đo số thật rồi nghỉ tới {clock(wake)}",
+        "ok",
+    )
     defer(t, wake, False, "Nghỉ sau khi gửi")
 
 
@@ -4411,7 +5545,12 @@ def refresh_stat(cli: Tik, t: dict, is_final_verify: bool = False) -> None:
     pre = t.get("verify_pre") if is_final_verify else t.get("cur_fl")
     gave = t.get("verify_expected") or t.get("last_api") or 0
     if kind == "follow":
-        latest, is_exact = cli.check_followers_detail(t["username"], ttl=25.0, force=False)
+        try:
+            latest, is_exact = cli.check_followers_detail(t["username"], ttl=25.0, force=False)
+        except Exception as e:
+            t["last_error"] = f"stat: {type(e).__name__}: {e}"[:200]
+            say(f"{label}: [stat] không check được FL thật: {e}", "warn")
+            latest, is_exact = None, False
         if latest is not None and apply_stat(t, latest, is_exact):
             cur = t["cur_fl"]
             if isinstance(pre, int) and isinstance(cur, int) and cur > pre:
@@ -4435,8 +5574,10 @@ def refresh_stat(cli: Tik, t: dict, is_final_verify: bool = False) -> None:
                 t["aweme_id"] = aid
             if uname and not t["username"]:
                 t["username"] = uname
-        except Exception:
+        except Exception as e:
             latest_val = None
+            t["last_error"] = f"stat: {type(e).__name__}: {e}"[:200]
+            say(f"{label}: [stat] không check được {stat_title} thật: {e}", "warn")
         if latest_val is not None and apply_stat(t, latest_val, True):
             cur = t["cur_fl"]
             if isinstance(pre, int) and isinstance(cur, int) and cur > pre:
@@ -4509,7 +5650,8 @@ def worker(cli: Tik, t: dict, opts, barrier: threading.Barrier | None) -> None:
             save_state()
         except Exception as e:
             t["note"] = f"{type(e).__name__}"
-            say(f"Luồng lỗi {t['key']}: {type(e).__name__}: {e}", "err")
+            t["last_error"] = f"worker: {type(e).__name__}: {e}"[:200]
+            say(f"Luồng lỗi {t['key']}: [worker] {type(e).__name__}: {e}", "err")
             STOP.wait(30)
     save_state(force=True)
 
@@ -4623,6 +5765,10 @@ def run(clients: dict[str, Tik], opts) -> list[dict]:
 def summary(tasks: list[dict], requests_made: int) -> None:
     path = f"ket_qua_tik_{dt.datetime.now():%Y%m%d_%H%M%S}.csv"
     _, _, _, total_follow_real, total_follow_api, total_like_real, total_like_api, total_view_real, total_view_api = _aggregate_stats(tasks)
+    total_delay = sum(float(t.get("delay_s_total") or 0.0) for t in tasks)
+    total_send_ms = sum(float(t.get("api_ms_total") or 0.0) for t in tasks)
+    send_samples = [float(t.get("api_ms_last") or 0.0) for t in tasks if t.get("api_ms_last")]
+    err_tasks = [t for t in tasks if t.get("last_error")]
     try:
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.writer(f)
@@ -4637,6 +5783,10 @@ def summary(tasks: list[dict], requests_made: int) -> None:
                 "api_total",
                 "real_total",
                 "requests_ok",
+                "api_ms",
+                "captcha_ms",
+                "delay_s",
+                "last_error",
                 "note",
             ])
             for t in tasks:
@@ -4653,6 +5803,10 @@ def summary(tasks: list[dict], requests_made: int) -> None:
                     t["api_total"],
                     t["real_total"],
                     t["ok"],
+                    round(float(t.get("api_ms_total") or 0.0), 1),
+                    round(float(t.get("captcha_ms_last") or 0.0), 1),
+                    round(float(t.get("delay_s_total") or 0.0), 1),
+                    t.get("last_error") or "",
                     t["note"],
                 ])
     except OSError as e:
@@ -4669,8 +5823,13 @@ def summary(tasks: list[dict], requests_made: int) -> None:
         tbl.add_column("API báo", justify="right", style="yellow")
         tbl.add_column("Thực tăng", justify="right", style="bold bright_green")
         tbl.add_column("Lần", justify="right")
+        tbl.add_column("Gửi(ms)", justify="right", style="white")
+        tbl.add_column("Delay", justify="right", style="yellow")
+        tbl.add_column("Lỗi cuối", style="red")
         tbl.add_column("Ghi chú", style="dim")
         for t in tasks:
+            api_ms = float(t.get("api_ms_last") or 0.0)
+            delay_s = float(t.get("delay_s_total") or 0.0)
             tbl.add_row(
                 _KIND_UI.get(t["kind"], ("Like", ""))[0],
                 f"@{t['username']}" if t["username"] else (t["aweme_id"] or t["raw"][:25]),
@@ -4681,78 +5840,114 @@ def summary(tasks: list[dict], requests_made: int) -> None:
                 f"+{t['api_total']:,}",
                 f"+{t['real_total']:,}",
                 str(t["ok"]),
+                f"{api_ms:.0f}" if api_ms > 0 else "-",
+                human(delay_s) if delay_s > 0 else "-",
+                (t.get("last_error") or "-")[:48],
                 t["note"] or "-",
             )
         CONSOLE.print()
         CONSOLE.print(tbl)
+        avg_send = (sum(send_samples) / len(send_samples)) if send_samples else 0.0
         CONSOLE.print(
             f"[bold bright_green]FL thực tăng: +{total_follow_real:,}[/bold bright_green]  |  "
             f"[yellow]FL API báo: +{total_follow_api:,}[/yellow]  |  "
             f"[bold bright_cyan]Like thực tăng: +{total_like_real:,} (API +{total_like_api:,})[/bold bright_cyan]  |  "
             f"[bold bright_yellow]View thực tăng: +{total_view_real:,} (API +{total_view_api:,})[/bold bright_yellow]  |  "
-            f"Tổng request: [bold]{requests_made}[/bold]  |  Đã lưu: [cyan]{path}[/cyan]"
+            f"Tổng request: [bold]{requests_made}[/bold]  |  "
+            f"Gửi TB: [white]{avg_send:.0f}ms[/white]  |  Delay tổng: [yellow]{human(total_delay)}[/yellow]  |  "
+            f"Lỗi cuối: [red]{len(err_tasks)}[/red]  |  Đã lưu: [cyan]{path}[/cyan]"
         )
     else:
-        print(f"\nTỔNG KẾT\n{'loại':<8}{'web':<14}{'mục tiêu':<24}{'lần':>6}{'API':>10}{'Thực':>10}")
+        print(f"\nTỔNG KẾT\n{'loại':<8}{'web':<14}{'mục tiêu':<24}{'lần':>6}{'API':>10}{'Thực':>10}{'Gửi(ms)':>9}{'Delay':>8}  lỗi cuối")
         for t in tasks:
             target = f"@{t['username']}" if t["kind"] == "follow" else (t["aweme_id"] or t["raw"])
             prov_n = t.get("provider_name") or "TikFollowers"
-            print(f"{t['kind']:<8}{prov_n:<14}{target[:22]:<24}{t['ok']:>6}{t['api_total']:>+10}{t['real_total']:>+10}")
+            api_ms = float(t.get("api_ms_last") or 0.0)
+            delay_s = float(t.get("delay_s_total") or 0.0)
+            print(
+                f"{t['kind']:<8}{prov_n:<14}{target[:22]:<24}{t['ok']:>6}{t['api_total']:>+10}{t['real_total']:>+10}"
+                f"{api_ms:>9.0f}{human(delay_s):>8}  {t.get('last_error') or '-'}"
+            )
         print(
             f"FL thực tăng: +{total_follow_real} | FL API báo: +{total_follow_api} | "
             f"Like thực tăng: +{total_like_real} (API +{total_like_api}) | "
-            f"View thực tăng: +{total_view_real} (API +{total_view_api}) | Tổng request: {requests_made} | Đã lưu: {path}"
+            f"View thực tăng: +{total_view_real} (API +{total_view_api}) | Tổng request: {requests_made} | "
+            f"Delay tổng: {human(total_delay)} | Lỗi cuối: {len(err_tasks)} | Đã lưu: {path}"
         )
+
+
+_WEB_NUM = {
+    "2": "tikfollowers",
+    "3": "tikfames",
+    "4": "leofame",
+    "5": "tikyfree",
+    "6": "mefreesocial",
+    "7": "fameviso",
+    "8": "naizop",
+    "9": "sitefame",
+    "10": "heyfreefollowers",
+}
+_WEB_ALIAS = {
+    "tf": "tikfollowers",
+    "fm": "tikfames",
+    "lf": "leofame",
+    "ty": "tikyfree",
+    "tiky": "tikyfree",
+    "mf": "mefreesocial",
+    "mefree": "mefreesocial",
+    "fv": "fameviso",
+    "fame": "fameviso",
+    "nz": "naizop",
+    "naiz": "naizop",
+    "sf": "sitefame",
+    "hf": "heyfreefollowers",
+    "hey": "heyfreefollowers",
+}
+
+
+def _web_alias_map() -> dict[str, str]:
+    m = dict(_WEB_NUM)
+    for k, meta in PROVIDERS.items():
+        m[k.lower()] = k
+        m[str(meta.get("short", "")).lower()] = k
+        m[str(meta.get("name", "")).lower()] = k
+    m.update(_WEB_ALIAS)
+    return m
+
+
+def _parse_web_tokens(web_opt: str) -> list[str]:
+    w = (web_opt or "").strip().lower()
+    all_active = [k for k, meta in PROVIDERS.items() if meta.get("in_all", True)]
+    if w in ("", "ask", "all", "both", "1"):
+        return list(all_active)
+    alias = _web_alias_map()
+    out: list[str] = []
+    for tok in (t for t in re.split(r"[\s,;+]+", w) if t):
+        if tok in ("all", "both", "1"):
+            for p in all_active:
+                if p not in out:
+                    out.append(p)
+            continue
+        p = alias.get(tok)
+        if p and p not in out:
+            out.append(p)
+    return out
 
 
 def resolve_web_providers(web_opt: str) -> list[str]:
-    w = (web_opt or "ask").strip().lower()
-    if w == "ask" and sys.stdin.isatty():
-        print(
-            "Chọn chế độ web: [1] Cả 3 web (TikFollowers + TikFames + Leofame [FL+View])  "
-            "[2] Chỉ TikFollowers  [3] Chỉ TikFames  [4] Chỉ Leofame (FL+View)"
-        )
-        try:
-            ans = input("Chế độ [1/2/3/4] (1): ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            ans = "1"
-        if ans in ("2", "tikfollowers"):
-            w = "tikfollowers"
-        elif ans in ("3", "tikfames"):
-            w = "tikfames"
-        elif ans in ("4", "leofame"):
-            w = "leofame"
-        else:
-            w = "all"
-    if w in ("2", "tikfollowers"):
-        return ["tikfollowers"]
-    if w in ("3", "tikfames"):
-        return ["tikfames"]
-    if w in ("4", "leofame"):
-        return ["leofame"]
-    return ["tikfollowers", "tikfames", "leofame"]
+    raw = (web_opt or "ask").strip().lower()
+    picked = _parse_web_tokens(raw)
+    if not picked:
+        picked = [k for k, meta in PROVIDERS.items() if meta.get("in_all", True)]
+    return picked
 
 
 def resolve_video_mode(mode_opt: str, entries: list[str]) -> str:
-    if mode_opt != "auto" or not sys.stdin.isatty():
-        return "like"
-    has_unprefixed_video = any(split_entry_prefix(r)[0] is None and is_video_entry(r) for r in entries)
-    if not has_unprefixed_video:
-        return "like"
-    print("Link video không ghi nhãn muốn buff: [1] Like (mặc định)  [2] View  [3] Cả Like + View")
-    try:
-        ans = input("Chọn [1/2/3] (1): ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        ans = "1"
-    if ans in ("2", "view", "views"):
-        return "view"
-    if ans in ("3", "both", "all", "like+view"):
-        return "like+view"
     return "like"
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Tăng Follow, Like & View TikTok đa luồng (TikFollowers + TikFames).")
+    ap = argparse.ArgumentParser(description="TikTok Boost")
     ap.add_argument(
         "-m",
         "--mode",
@@ -4762,62 +5957,60 @@ def main() -> int:
     )
     ap.add_argument(
         "--web",
-        choices=("ask", "all", "both", "tikfollowers", "tikfames", "leofame", "1", "2", "3", "4"),
-        default="ask",
-        help="all/both (cả 3 web) / tikfollowers / tikfames / leofame",
+        default="all",
+        help="1/all | 2..10 | tên/alias (tf fm lf ty mf fv nz sf hf) | combo vd 5,7",
     )
-    ap.add_argument("-u", "--user", help="username hoặc link TikTok (nhiều mục tiêu cách nhau dấu phẩy)")
-    ap.add_argument("-f", "--file", default="", help=f"file danh sách mục tiêu (mặc định tự đọc {LIST_FILE} nếu có)")
+    ap.add_argument("-u", "--user", help="username hoặc link TikTok (cách nhau dấu phẩy)")
+    ap.add_argument("-f", "--file", default="", help=f"file danh sách mục tiêu (mặc định {LIST_FILE})")
     ap.add_argument("-a", "--amount", type=int, default=0, help="số lượng mỗi lần (0 = server tự chọn)")
-    ap.add_argument("-w", "--workers", type=int, default=60, help="số luồng worker tối đa (mặc định: 60)")
+    ap.add_argument("-w", "--workers", type=int, default=60, help="số luồng worker (mặc định 60)")
     ap.add_argument(
         "-c",
         "--concurrency",
         type=int,
         default=0,
-        help="số request API chạy song song (0 = tự động: 4 nếu 1 IP, hoặc theo số proxy)",
+        help="request API song song (0 = tự động)",
     )
     ap.add_argument(
         "--pace",
         type=float,
         default=-1.0,
-        help="giãn nhịp giữa các lần gửi cùng IP (giây; -1 = tự động: 1.2s nếu 1 IP, 0.05s nếu có proxy)",
+        help="giãn nhịp giữa các lần gửi cùng IP (giây; -1 = tự động)",
     )
     ap.add_argument(
         "-p",
         "--proxy-file",
         default="",
-        help=f"file proxy (mỗi dòng ip:port hoặc user:pass@ip:port; tự đọc {PROXY_FILE} nếu có)",
+        help=f"file proxy (mặc định {PROXY_FILE})",
     )
-    ap.add_argument("--no-proxy", action="store_true", help=f"bỏ qua {PROXY_FILE} kể cả khi có sẵn")
+    ap.add_argument("--no-proxy", action="store_true", help="bỏ qua file proxy")
     ap.add_argument(
         "--no-sync",
         dest="sync",
         action="store_false",
-        help="mỗi mục tiêu chạy độc lập (mặc định: xuất phát & nghỉ cùng lúc)",
+        help="mỗi mục tiêu chạy độc lập",
     )
     ap.add_argument("--cooldown", type=float, default=900, help="nghỉ (giây) nếu server không trả giờ")
-    ap.add_argument("--token", default=DEFAULT_TOKEN, help="x-request-token thủ công (hoặc biến TIK_TOKEN)")
-    ap.add_argument("--cookie", default=DEFAULT_COOKIE, help="cookie request_binding (hoặc biến TIK_COOKIE)")
-    ap.add_argument("--plain", action="store_true", help="dùng giao diện log thường (không dùng bảng Rich)")
-    ap.add_argument("--split", action="store_true", help="tách mỗi web thành 1 dòng riêng trong bảng Rich")
-    ap.add_argument("--fresh", action="store_true", help="bỏ qua tik_state.json cũ để lấy lại Gốc/Sau mới từ đầu")
+    ap.add_argument("--token", default=DEFAULT_TOKEN, help="x-request-token thủ công")
+    ap.add_argument("--cookie", default=DEFAULT_COOKIE, help="cookie request_binding")
+    ap.add_argument("--plain", action="store_true", help="log thường (không dùng bảng Rich)")
+    ap.add_argument("--split", action="store_true", help="tách mỗi web thành 1 dòng riêng")
+    ap.add_argument("--fresh", action="store_true", help="bỏ qua tik_state.json cũ")
     ap.add_argument(
         "--turnstile",
-        choices=("auto", "camoufox", "ez", "ez-service", "capmonster", "off"),
+        choices=("auto", "patchright", "camoufox", "ez", "ez-service", "capmonster", "off"),
         default=os.getenv("TIK_TURNSTILE", "auto"),
-        help="cách giải Turnstile human_check: auto (mặc định) / ez (Chrome local) / "
-        "ez-service (gọi EzSolver service) / capmonster / off",
+        help="backend giải Turnstile: auto / patchright / camoufox / ez / ez-service / capmonster / off",
     )
     ap.add_argument(
         "--capmonster-key",
         default=os.getenv("CAPMONSTER_API_KEY", ""),
-        help="API key CapMonster Cloud (hoặc biến CAPMONSTER_API_KEY)",
+        help="API key CapMonster Cloud",
     )
     ap.add_argument(
         "--ezsolver-url",
         default=os.getenv("EZSOLVER_URL", ""),
-        help="URL EzSolver service (mặc định http://127.0.0.1:8191 khi dùng --turnstile ez-service)",
+        help="URL EzSolver service",
     )
     ap.add_argument(
         "--turnstile-timeout",
@@ -4828,19 +6021,19 @@ def main() -> int:
     ap.add_argument(
         "--turnstile-headless",
         action="store_true",
-        help="chạy Chrome headless thật (Turnstile thường từ chối 600010; mặc định đã ẩn cửa sổ nên không cần dùng)",
+        help="chạy Chrome headless",
     )
     ap.add_argument(
         "--turnstile-show",
         action="store_true",
         default=os.getenv("TIK_TURNSTILE_SHOW", "").strip().lower() in ("1", "true", "yes", "on"),
-        help="hiện cửa sổ Chrome của solver local để debug (mặc định ẩn ngoài màn hình, không hiện taskbar)",
+        help="hiện cửa sổ Chrome của solver",
     )
     ap.add_argument(
         "--turnstile-workers",
         type=int,
         default=int(os.getenv("TIK_TURNSTILE_WORKERS", "0") or 0),
-        help="số cửa sổ Chrome ẩn giải Turnstile song song (0 = tự động theo CPU/RAM: 1 trên VPS yếu, 2, 3 trên máy mạnh)",
+        help="số cửa sổ Chrome ẩn giải Turnstile song song (0 = tự động)",
     )
     ap.add_argument("--base", default=BASE, help=argparse.SUPPRESS)
     opts = ap.parse_args()
@@ -4862,18 +6055,8 @@ def main() -> int:
 
     if not opts.file and not opts.user and os.path.exists(LIST_FILE):
         opts.file = LIST_FILE
-
     if not opts.user and not opts.file:
-        try:
-            entered = input(
-                f"Nhập username / link TikTok (cách nhau dấu phẩy, hoặc Enter để theo dõi file {LIST_FILE}): "
-            ).strip()
-        except (EOFError, KeyboardInterrupt):
-            entered = ""
-        if entered:
-            opts.user = entered
-        else:
-            opts.file = LIST_FILE
+        opts.file = LIST_FILE
 
     opts.providers = resolve_web_providers(opts.web)
     entries = read_entries(opts)
@@ -4912,6 +6095,31 @@ def main() -> int:
         if prov == "leofame":
             CLIENTS["leofame"] = LeofameTik(proxies=proxies, pool=max(8, opts.concurrency * 4) if len(proxies) <= 1 else max(32, opts.workers))
             active_providers.append("leofame")
+            continue
+        if prov in ("tikyfree", "mefreesocial", "fameviso", "naizop", "sitefame", "heyfreefollowers"):
+            if prov in ("tikyfree", "mefreesocial"):
+                api_base = "https://api.takipkit.com" if prov == "tikyfree" else "https://api.mefreesocial.com"
+                cli = FreeApiTik(
+                    prov,
+                    api_base,
+                    prov,
+                    proxies=proxies,
+                    pool=pool_sz,
+                    timeout=25,
+                    hc_solver=hc_solver,
+                )
+            elif prov == "fameviso":
+                cli = FameVisoTik(proxies=proxies, pool=pool_sz, timeout=25, hc_solver=hc_solver)
+            elif prov == "naizop":
+                cli = NaizopTik(proxies=proxies, pool=pool_sz, timeout=25, hc_solver=hc_solver)
+            elif prov == "sitefame":
+                cli = SiteFameTik(proxies=proxies, pool=pool_sz, timeout=25, hc_solver=hc_solver)
+            else:
+                cli = HeyFreeTik(proxies=proxies, pool=pool_sz, timeout=25, hc_solver=hc_solver)
+            CLIENTS[prov] = cli
+            active_providers.append(prov)
+            if prov in ("tikyfree", "mefreesocial", "fameviso") and not hc_solver.enabled:
+                say(f"{meta['name']}: cần Turnstile solver nhưng đang tắt (--turnstile off)", "warn")
             continue
         cli = Tik(
             base=opts.base if (opts.base != BASE and len(opts.providers) == 1) else meta["base"],
@@ -4958,7 +6166,7 @@ def main() -> int:
                     p_st["reason"] = pause_reason
                 CLIENTS[prov] = cli
                 active_providers.append(prov)
-                say(f"{meta['name']}: {e} — giữ trong danh sách và tự thử lại lúc {clock(wake)}", "warn")
+                say(f"{meta['name']}: [token] {e} — giữ trong danh sách và tự thử lại lúc {clock(wake)}", "warn")
 
     if not active_providers:
         return 1

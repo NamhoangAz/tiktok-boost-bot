@@ -10,7 +10,7 @@ import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-VALID_PROVIDERS = ("tikfollowers", "tikfames", "leofame")
+VALID_PROVIDERS = ("tikfollowers", "tikfames", "leofame", "tikyfree", "mefreesocial", "fameviso", "naizop", "sitefame", "heyfreefollowers")
 VALID_MODES = ("auto", "follow", "like", "view", "like+view")
 VALID_VIDEO_MODES = ("like", "view", "like+view")
 
@@ -18,7 +18,7 @@ VALID_VIDEO_MODES = ("like", "view", "like+view")
 RULES_SPEC: dict[str, tuple[str, float, float, str]] = {
     "mode": ("choice:auto,follow,like,view,like+view", 0, 0, "chế độ cho mục tiêu không ghi tiền tố"),
     "video_mode": ("choice:like,view,like+view", 0, 0, "chế độ cho link video không ghi tiền tố"),
-    "providers": ("list", 0, 0, "web bật (tikfollowers,tikfames,leofame)"),
+    "providers": ("list", 0, 0, "web bật (tikfollowers,tikfames,leofame,tikyfree,mefreesocial,fameviso,naizop,sitefame,heyfreefollowers)"),
     "workers": ("int", 1, 64, "số luồng worker tối đa (mặc định 8)"),
     "concurrency": ("int", 1, 16, "số request song song mỗi web (mặc định 2)"),
     "pace": ("float", 0.05, 30, "giây giãn cách giữa 2 lần gửi cùng web (mặc định 1.5)"),
@@ -32,7 +32,7 @@ RULES_SPEC: dict[str, tuple[str, float, float, str]] = {
 class Rules:
     mode: str = "auto"
     video_mode: str = "like"
-    providers: list[str] = field(default_factory=lambda: ["tikfollowers", "tikfames", "leofame"])
+    providers: list[str] = field(default_factory=lambda: ["tikfollowers", "tikfames", "leofame", "tikyfree", "mefreesocial", "fameviso", "naizop", "sitefame"])
     workers: int = 8
     concurrency: int = 2
     pace: float = 1.5

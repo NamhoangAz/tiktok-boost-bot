@@ -1,7 +1,7 @@
 # TikTok Boost Bot
 
 Bot Telegram điều khiển tăng follow / like / view TikTok qua nhiều web provider
-(`tikfollowers`, `tikfames`, `leofame`), chạy engine dựng sẵn trong `app/tik_core.py`.
+(`tikfollowers`, `tikfames`, `leofame`, `tikyfree`, `mefreesocial`, `fameviso`, `naizop`, `sitefame`, `heyfreefollowers`), chạy engine dựng sẵn trong `app/tik_core.py`.
 
 - Điều khiển hoàn toàn bằng **bảng nút ReplyKeyboard** trong Telegram — bấm là chạy, không cần nhớ lệnh.
 - **Không giới hạn** số mục tiêu, số tài khoản hay hạn mức ngày.
@@ -37,9 +37,9 @@ Biến môi trường (không bắt buộc tất cả):
 | `ADMIN_IDS` | Danh sách Telegram user id admin, cách nhau dấu phẩy | `8249205817,8898990568` |
 | `PORT` | Cổng HTTP `/healthz` | `8080` |
 | `DATA_DIR` | Thư mục dữ liệu runtime | `./data` |
-| `TIK_TURNSTILE` | Cách giải Turnstile: `auto` / `ez` / `capmonster` / `ez-service` / `camoufox` / `off` | `auto` |
+| `TIK_TURNSTILE` | Cách giải Turnstile: `auto` / `ez` / `capmonster` / `ez-service` / `camoufox` / `patchright` / `off` | `auto` |
 | `TIK_TURNSTILE_TIMEOUT` | Giây chờ tối đa mỗi token Turnstile | `60` |
-| `TIK_TURNSTILE_HEADLESS` | `1` = chạy Chrome ẩn hoàn toàn (headless) | `0` |
+| `TIK_TURNSTILE_HEADLESS` | `1`/`0` = ép headless; trống = tự bật khi không có `DISPLAY` (Render/Linux) | tự động |
 | `TIK_TURNSTILE_SHOW` | `1` = hiện cửa sổ Chrome khi giải (mặc định ẩn) | `0` |
 | `TIK_TURNSTILE_WORKERS` | Số cửa sổ Chrome giải song song, `0` = tự tính | `0` |
 | `CAPMONSTER_API_KEY` | Key CapMonster Cloud (khi `TIK_TURNSTILE=capmonster` hoặc `auto`) | trống |
@@ -49,11 +49,11 @@ Biến môi trường (không bắt buộc tất cả):
 - Admin mặc định trong `app/config.py`: `DEFAULT_ADMINS = "8249205817,8898990568"` (chủ bot `8249205817`).
 - Không còn token bảng web, URL public, hạn mức ngày hay giới hạn số mục tiêu — đã bỏ hoàn toàn.
 - Bot và engine đặt `trust_env = False` (bỏ qua `HTTP_PROXY`/`HTTPS_PROXY` của máy); `start_local.ps1` và `watchdog.ps1` cũng xoá các biến proxy trước khi chạy bot. Nhờ vậy `getUpdates` đi thẳng tới `api.telegram.org`, không bị proxy tạm làm `ReadTimeout`.
-- Với `TIK_TURNSTILE=auto`, thứ tự ưu tiên: có `CAPMONSTER_API_KEY` → CapMonster; có `EZSOLVER_URL` → EzSolver service; còn lại → Chrome local qua `nodriver` (cần đã cài Google Chrome). Đặt `TIK_TURNSTILE=off` nếu muốn tắt hẳn solver.
+- Với `TIK_TURNSTILE=auto`, thứ tự ưu tiên: có `CAPMONSTER_API_KEY` → CapMonster; có `EZSOLVER_URL` → EzSolver service; còn lại → `camoufox` → `patchright` (Chromium stealth, tự cài trong build Render) → Chrome local qua `nodriver`. Đặt `TIK_TURNSTILE=off` nếu muốn tắt hẳn solver.
 
 ## 2. Chạy nhanh
 
-Yêu cầu: Python 3.10+ (Render dùng 3.12.7). Để giải Turnstile bằng Chrome local cần cài Google Chrome; hoặc dùng CapMonster (`CAPMONSTER_API_KEY`) / EzSolver service (`EZSOLVER_URL`) / tắt bằng `TIK_TURNSTILE=off`.
+Yêu cầu: Python 3.10+ (Render dùng 3.12.7). Trên Render, `render.yaml` cài sẵn `patchright` + Chromium (`python -m patchright install chromium`) để giải Turnstile headless; vẫn có thể dùng CapMonster (`CAPMONSTER_API_KEY`) / EzSolver service (`EZSOLVER_URL`) / tắt bằng `TIK_TURNSTILE=off`.
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -97,9 +97,9 @@ Provider theo loại:
 
 | Loại | Web provider |
 |------|--------------|
-| follow | `tikfollowers`, `tikfames`, `leofame` |
-| like | `tikfollowers`, `tikfames` |
-| view | `leofame` |
+| follow | cả 9 web |
+| like | `tikfollowers`, `tikfames`, `tikyfree`, `mefreesocial`, `fameviso`, `naizop`, `sitefame`, `heyfreefollowers` |
+| view | `leofame`, `tikyfree`, `mefreesocial`, `fameviso`, `naizop`, `sitefame`, `heyfreefollowers` |
 
 ## 4. Tài khoản — mỗi dòng 1 tài khoản
 
@@ -119,7 +119,7 @@ leofame|leo1||cookie=abc|1.2.3.4:10800
 
 - 5 cột; cột trống được phép (vd `tikfames|tk2`).
 - `proxy` nhận `http://...`, `socks5://...`, `host:port`, `user:pass@host:port`, `host:port:user:pass` — script tự chuẩn hoá.
-- Tên tài khoản không trùng nhau; provider phải là một trong 3 web trên.
+- Tên tài khoản không trùng nhau; provider phải là một trong 9 web trên.
 - Không còn cột hạn mức ngày.
 
 ## 5. Quy tắc
@@ -130,7 +130,7 @@ Bảng quy tắc trong `data/settings.json`, sửa bằng nút **⚙️ Quy tắ
 |------|---------|----------|
 | `mode` | `auto` / `follow` / `like` / `view` / `like+view` | `auto` |
 | `video_mode` | `like` hoặc `view` cho link video | `like` |
-| `providers` | Danh sách web bật, cách nhau dấu phẩy | `tikfollowers,tikfames,leofame` |
+| `providers` | Danh sách web bật, cách nhau dấu phẩy | 8 web (tất cả trừ `heyfreefollowers`) |
 | `workers` | Số luồng xử lý (1–64) | `8` |
 | `concurrency` | Số request đồng thời mỗi web (1–8) | `2` |
 | `pace` | Giây nghỉ giữa 2 request (0.2–10) | `1.5` |
@@ -241,7 +241,8 @@ Lưu ý: bot chỉ chạy khi máy bật/không ngủ. Máy tắt hoặc sleep t
 - **Plan free** tự ngủ sau ~15 phút không có request → không phù hợp treo 24/7 thật sự.
 - Muốn chạy **24/7** trên Render: nâng plan trả phí (Starter+) và bật disk (bỏ comment khối `disk` trong `render.yaml`, đổi `DATA_DIR=/var/data`) để giữ `data/` sau restart.
 - Deploy tự động bằng API (tùy chọn): `.\scripts\deploy_render.ps1 -RenderApiKey "rnd_xxx" -BotToken "<token>"`.
-- **UptimeRobot** (chỉ khi có URL công khai): tạo HTTP(s) monitor trỏ tới `https://<service>.onrender.com/healthz`, chu kỳ 5 phút. Monitor này giữ service Render free không ngủ; nó **không** trỏ được vào `127.0.0.1`/`localhost` của máy Windows. Trên Render cũng nên đặt `TIK_TURNSTILE=capmonster` (kèm `CAPMONSTER_API_KEY`) hoặc `ez-service` (kèm `EZSOLVER_URL`) vì runtime Python thuần không có Chrome cho solver local.
+- Build chạy `pip install -r requirements.txt && python -m patchright install chromium` để có Chromium headless giải Turnstile. Với `TIK_TURNSTILE=auto` trên Render (không có `DISPLAY`), solver tự chọn `patchright` headless nếu không có `CAPMONSTER_API_KEY`/`EZSOLVER_URL`.
+- **UptimeRobot** (chỉ khi có URL công khai): tạo HTTP(s) monitor trỏ tới `https://<service>.onrender.com/healthz`, chu kỳ 5 phút. Monitor này giữ service Render free không ngủ; nó **không** trỏ được vào `127.0.0.1`/`localhost` của máy Windows. Có thể đặt thêm `TIK_TURNSTILE=capmonster` (kèm `CAPMONSTER_API_KEY`) hoặc `ez-service` (kèm `EZSOLVER_URL`) nếu muốn dùng dịch vụ ngoài.
 
 ## 12. Cấu trúc thư mục
 
@@ -286,7 +287,7 @@ Test offline (không gọi mạng TikTok/Telegram) kiểm tra cấu hình, accou
 | `409 Conflict` | Có 2 poller cùng token — chạy lại `.\scripts\start_local.ps1` để dừng bản cũ |
 | Bot chết liên tục | `watchdog` tự chạy lại sau 5 giây; xem lỗi trong `data/bot.err.log` |
 | `GET /healthz` không lên | Cổng `PORT` bị chiếm; đổi `-Port` khi chạy `start_local.ps1` |
-| Turnstile không có token | Kiểm tra Chrome đã cài (chế độ `ez`/`auto` local), hoặc đặt `CAPMONSTER_API_KEY` / `EZSOLVER_URL`; tắt bằng `TIK_TURNSTILE=off` |
+| Turnstile không có token | Kiểm tra Chromium của `patchright` đã cài (`python -m patchright install chromium`), hoặc đặt `CAPMONSTER_API_KEY` / `EZSOLVER_URL`; tắt bằng `TIK_TURNSTILE=off` |
 | UptimeRobot báo down / không tạo được monitor localhost | UptimeRobot cần URL công khai; dùng URL Render `https://<service>.onrender.com/healthz` hoặc bỏ qua vì watchdog đã tự restart local |
 | Render free bị ngủ | Nâng plan Starter+ và bật disk như mục 11; hoặc UptimeRobot ping `/healthz` mỗi 5 phút (ngủ theo chính sách free vẫn có thể xảy ra) |
 | Muốn thu hồi quyền ai đó | Admin bấm **👥 Người dùng** → chọn **Thu hồi** |

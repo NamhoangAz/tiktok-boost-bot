@@ -11,7 +11,7 @@ services:
     region: singapore
     branch: main
     autoDeploy: true
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.txt && python -m patchright install chromium
     startCommand: python -m app.main
     healthCheckPath: /healthz
     envVars:

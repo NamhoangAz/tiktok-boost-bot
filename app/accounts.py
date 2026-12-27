@@ -3,7 +3,7 @@
 Định dạng 1 dòng (các trường phân tách bằng dấu |):
     provider|tên|token|cookie|proxy
 
-- provider : tikfollowers | tikfames | leofame
+- provider : tikfollowers | tikfames | leofame | tikyfree | mefreesocial | fameviso | naizop | sitefame | heyfreefollowers
 - tên      : duy nhất toàn cục, [a-z0-9][a-z0-9._-]{0,23}
 - token    : x-request-token (tuỳ chọn, trống = server tự cấp)
 - cookie   : cookie phiên (tuỳ chọn)
@@ -20,12 +20,12 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-VALID_PROVIDERS = ("tikfollowers", "tikfames", "leofame")
+VALID_PROVIDERS = ("tikfollowers", "tikfames", "leofame", "tikyfree", "mefreesocial", "fameviso", "naizop", "sitefame", "heyfreefollowers")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,23}$")
 
 HEADER = """# Mỗi tài khoản là một dòng:
 # provider|ten|token|cookie|proxy
-# provider: tikfollowers | tikfames | leofame
+# provider: tikfollowers | tikfames | leofame | tikyfree | mefreesocial | fameviso | naizop | sitefame | heyfreefollowers
 # Vi du:
 # tikfollowers|tk1|||http://user:pass@1.2.3.4:8000
 # leofame|leo1

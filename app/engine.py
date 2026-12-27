@@ -43,6 +43,14 @@ def _reset_core() -> None:
     tik_core.LIVE_MODE = False
 
 
+def _solver_headless() -> bool:
+    """Mặc định headless khi chạy server Linux không có DISPLAY (Render); env TIK_TURNSTILE_HEADLESS ghi đè."""
+    raw = (os.getenv("TIK_TURNSTILE_HEADLESS") or "").strip().lower()
+    if raw:
+        return raw in ("1", "true", "yes", "on")
+    return os.name != "nt" and not (os.getenv("DISPLAY") or "").strip()
+
+
 def _make_solver():
     """Turnstile solver dùng chung cho mọi Endpoint (auto: CapMonster -> EzSolver -> Chrome/Camoufox)."""
     mode = (os.getenv("TIK_TURNSTILE") or "auto").strip().lower() or "auto"
@@ -50,7 +58,7 @@ def _make_solver():
         capmonster_key=(os.getenv("CAPMONSTER_API_KEY") or "").strip(),
         ezsolver_url=(os.getenv("EZSOLVER_URL") or "").strip(),
         timeout=float(os.getenv("TIK_TURNSTILE_TIMEOUT") or "60"),
-        headless=(os.getenv("TIK_TURNSTILE_HEADLESS") or "").strip().lower() in ("1", "true", "yes", "on"),
+        headless=_solver_headless(),
         hidden=(os.getenv("TIK_TURNSTILE_SHOW") or "").strip().lower() not in ("1", "true", "yes", "on"),
         workers=int(os.getenv("TIK_TURNSTILE_WORKERS") or "0"),
     )
@@ -97,6 +105,26 @@ def _build_client(provider: str, accounts: list[Account], rules: Rules, hc_solve
         cli.endpoints = endpoints
         return cli
 
+    if provider in ("tikyfree", "mefreesocial"):
+        api_base = "https://api.takipkit.com" if provider == "tikyfree" else "https://api.mefreesocial.com"
+        return tik_core.FreeApiTik(
+            provider,
+            api_base,
+            provider,
+            proxies=[],
+            pool=max(16, int(rules.concurrency) * 4),
+            timeout=25,
+            hc_solver=hc_solver,
+        )
+    if provider == "fameviso":
+        return tik_core.FameVisoTik(proxies=[], pool=max(16, int(rules.concurrency) * 4), timeout=25, hc_solver=hc_solver)
+    if provider == "naizop":
+        return tik_core.NaizopTik(proxies=[], pool=max(16, int(rules.concurrency) * 4), timeout=25, hc_solver=hc_solver)
+    if provider == "sitefame":
+        return tik_core.SiteFameTik(proxies=[], pool=max(16, int(rules.concurrency) * 4), timeout=25, hc_solver=hc_solver)
+    if provider == "heyfreefollowers":
+        return tik_core.HeyFreeTik(proxies=[], pool=max(16, int(rules.concurrency) * 4), timeout=25, hc_solver=hc_solver)
+
     cli = tik_core.Tik(
         base=meta["base"],
         token="",
@@ -131,6 +159,7 @@ TASK_FIELDS = (
     "key", "target_id", "provider", "provider_name", "kind", "raw", "username", "aweme_id",
     "base_fl", "cur_fl", "api_total", "real_total", "last_api", "last_real", "ok", "note",
     "phase", "dead", "ready_at", "verify_at",
+    "api_ms_last", "api_ms_total", "captcha_ms_last", "delay_s_last", "delay_s_total", "last_error",
 )
 
 
@@ -262,6 +291,9 @@ class BoostEngine:
                 row["last_real"] = int(t.get("last_real") or 0)
                 row["last_api"] = int(t.get("last_api") or 0)
                 row["dead"] = bool(t.get("dead"))
+                for fk in ("api_ms_last", "api_ms_total", "captcha_ms_last", "delay_s_last", "delay_s_total"):
+                    row[fk] = round(float(t.get(fk) or 0.0), 1)
+                row["last_error"] = str(t.get("last_error") or "")
                 out.append(row)
             except Exception:
                 continue
@@ -365,6 +397,10 @@ def state_as_tasks(store: Store) -> list[dict]:
 
 def format_report(tasks: list[dict], usage: dict, running: bool) -> str:
     tot = totals_from_rows(tasks)
+    total_delay = sum(float(t.get("delay_s_total") or 0.0) for t in tasks)
+    send_samples = [float(t.get("api_ms_last") or 0.0) for t in tasks if t.get("api_ms_last")]
+    avg_send = (sum(send_samples) / len(send_samples)) if send_samples else 0.0
+    err_tasks = [t for t in tasks if t.get("last_error")]
     lines = [
         "📈 BÁO CÁO TIẾN ĐỘ" + (" (đang chạy)" if running else " (đã lưu)"),
         f"• Mục tiêu: {tot['targets']} (sống {tot['active']}, bỏ {tot['dead']})",
@@ -372,6 +408,7 @@ def format_report(tasks: list[dict], usage: dict, running: bool) -> str:
         f"• Like thực tăng: +{tot['like_real']:,} (API báo +{tot['like_api']:,})",
         f"• View thực tăng: +{tot['view_real']:,} (API báo +{tot['view_api']:,})",
         f"• Hôm nay ({usage.get('day', '-')}): tổng {usage.get('global', 0)} request gửi",
+        f"• Gửi TB: {avg_send:.0f}ms | Delay tổng: {human_delay(total_delay)} | Lỗi: {len(err_tasks)}",
     ]
     if tasks:
         lines.append("")
@@ -387,5 +424,24 @@ def format_report(tasks: list[dict], usage: dict, running: bool) -> str:
             api = int(t.get("api_total") or 0)
             ok = int(t.get("ok") or 0)
             note = str(t.get("note") or "")
-            lines.append(f"- [{tag}] {name} @ {prov}: +{real} thực / +{api} API ({ok} lần)" + (f" — {note}" if note else ""))
+            api_ms = float(t.get("api_ms_last") or 0.0)
+            delay_s = float(t.get("delay_s_total") or 0.0)
+            err = str(t.get("last_error") or "")
+            line = f"- [{tag}] {name} @ {prov}: +{real} thực / +{api} API ({ok} lần)"
+            if api_ms or delay_s:
+                line += f" · gửi {api_ms:.0f}ms · delay {human_delay(delay_s)}"
+            if note:
+                line += f" — {note}"
+            if err:
+                line += f" · lỗi: {err[:80]}"
+            lines.append(line)
     return "\n".join(lines)
+
+
+def human_delay(sec: float) -> str:
+    sec = float(max(0.0, sec))
+    if sec >= 3600:
+        return f"{int(sec // 3600)}h{int(sec % 3600 // 60):02d}m"
+    if sec >= 60:
+        return f"{int(sec // 60)}m{int(sec % 60):02d}s"
+    return f"{sec:.1f}s" if sec < 10 else f"{int(sec)}s"

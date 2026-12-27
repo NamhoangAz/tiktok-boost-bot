@@ -77,7 +77,7 @@ check("config.ADMIN_IDS có 8249205817 + 8898990568", config.ADMIN_IDS == [82492
 check("config.DEFAULT_ADMINS có chủ bot thật 8249205817", "8249205817" in config.DEFAULT_ADMINS and "8898990568" in config.DEFAULT_ADMINS)
 check("config.PORT theo env", config.PORT == PORT, f"{config.PORT} != {PORT}")
 check("không còn PANEL_TOKEN / PUBLIC_URL", not hasattr(config, "PANEL_TOKEN") and not hasattr(config, "PUBLIC_URL"))
-check("tik_core.PROVIDERS đủ 3 web", set(tik_core.PROVIDERS) == {"tikfollowers", "tikfames", "leofame"})
+check("tik_core.PROVIDERS đủ 9 web", set(tik_core.PROVIDERS) == {"tikfollowers", "tikfames", "leofame", "tikyfree", "mefreesocial", "fameviso", "naizop", "sitefame", "heyfreefollowers"})
 
 # =====================================================================
 section("2. accounts — mỗi tài khoản 1 dòng, bỏ hạn mức")
@@ -132,7 +132,7 @@ check("clear trả số lượng đã xoá", ab2.clear() == 1 and ab2.list() == 
 section("3. rules — quy tắc, không còn hạn mức ngày")
 r = Rules()
 check("mặc định workers/concurrency/pace", (r.workers, r.concurrency, r.pace) == (8, 2, 1.5), str((r.workers, r.concurrency, r.pace)))
-check("mặc định providers bật cả 3", r.providers == ["tikfollowers", "tikfames", "leofame"])
+check("mặc định providers bật 8 web", r.providers == ["tikfollowers", "tikfames", "leofame", "tikyfree", "mefreesocial", "fameviso", "naizop", "sitefame"])
 check("mặc định cooldown/sync/amount", (r.cooldown_sec, r.sync, r.amount) == (900, True, 0))
 check("không còn cap/max_targets", not hasattr(r, "account_daily_cap") and not hasattr(r, "provider_daily_cap")
       and not hasattr(r, "global_daily_cap") and not hasattr(r, "max_targets"))
@@ -161,8 +161,8 @@ rh.set("concurrency", "3")
 check("RuleHolder lưu file + snapshot", rh.snapshot().workers == 6 and rh.snapshot().concurrency == 3)
 rh2 = RuleHolder(rh_path)
 check("RuleHolder đọc lại từ file", rh2.snapshot().workers == 6 and rh2.snapshot().concurrency == 3)
-check("toggle_provider tắt web", rh2.toggle_provider("leofame") == "tikfollowers,tikfames")
-check("toggle_provider bật lại web", rh2.toggle_provider("leofame") == "tikfollowers,tikfames,leofame")
+check("toggle_provider tắt web", rh2.toggle_provider("leofame") == "tikfollowers,tikfames,tikyfree,mefreesocial,fameviso,naizop,sitefame")
+check("toggle_provider bật lại web", rh2.toggle_provider("leofame") == "tikfollowers,tikfames,leofame,tikyfree,mefreesocial,fameviso,naizop,sitefame")
 rh2.set("providers", "leofame")
 check("toggle_provider: không tắt được web cuối", raises(lambda: rh2.toggle_provider("leofame"), ValueError))
 
@@ -201,9 +201,9 @@ check("kinds: link video -> like", targets.kinds_for(valid_entries[2], auto) == 
 check("kinds: video_mode=view -> view", targets.kinds_for(valid_entries[2], vm_view) == ["view"])
 check("kinds: both:video -> like+view", targets.kinds_for(valid_entries[6], auto) == ["like", "view"])
 check("kinds: mode=follow ép follow", targets.kinds_for(valid_entries[2], m_follow) == ["follow"])
-check("providers_for_kind follow = cả 3", targets.providers_for_kind("follow", auto) == ["tikfollowers", "tikfames", "leofame"])
-check("providers_for_kind like = tikfollowers,tikfames", targets.providers_for_kind("like", auto) == ["tikfollowers", "tikfames"])
-check("providers_for_kind view = leofame", targets.providers_for_kind("view", auto) == ["leofame"])
+check("providers_for_kind follow = cả 8", targets.providers_for_kind("follow", auto) == ["tikfollowers", "tikfames", "leofame", "tikyfree", "mefreesocial", "fameviso", "naizop", "sitefame"])
+check("providers_for_kind like = 7 web", targets.providers_for_kind("like", auto) == ["tikfollowers", "tikfames", "tikyfree", "mefreesocial", "fameviso", "naizop", "sitefame"])
+check("providers_for_kind view = 6 web", targets.providers_for_kind("view", auto) == ["leofame", "tikyfree", "mefreesocial", "fameviso", "naizop", "sitefame"])
 
 tb = targets.TargetBook(TMP / "targets_unit.txt")
 added, skipped, errors = tb.add_many(
@@ -328,7 +328,7 @@ try:
     deadline = time.time() + 3
     while "opts" not in run_calls and time.time() < deadline:
         time.sleep(0.02)
-    check("run() nhận đủ 3 web", set(run_calls.get("clients", {})) == {"tikfollowers", "tikfames", "leofame"})
+    check("run() nhận đủ 8 web", set(run_calls.get("clients", {})) == {"tikfollowers", "tikfames", "leofame", "tikyfree", "mefreesocial", "fameviso", "naizop", "sitefame"})
     opts = run_calls.get("opts")
     check("opts lấy từ rules (workers/pace/cooldown)",
           opts is not None and (opts.workers, opts.pace, opts.cooldown) == (8, 1.5, 900.0))
@@ -338,7 +338,7 @@ try:
           and not hasattr(opts, "provider_daily_cap"))
     check("opts mục tiêu: mode/video_mode/providers",
           opts is not None and opts.mode == "auto" and opts.video_mode == "like"
-          and opts.providers == ["tikfollowers", "tikfames", "leofame"])
+          and opts.providers == ["tikfollowers", "tikfames", "leofame", "tikyfree", "mefreesocial", "fameviso", "naizop", "sitefame"])
     check("thread engine đặt tên boost-engine", run_calls.get("thread") == "boost-engine")
     ok2, msg2 = eng.start()
     check("start lần 2 khi đang chạy -> từ chối", (not ok2) and "đang chạy" in msg2.lower(), msg2)
@@ -346,7 +346,7 @@ try:
     check("status running + targets_count", st["running"] is True and st["targets_count"] == 2)
     check("status rules khớp snapshot", st["rules"]["workers"] == 8 and st["rules"]["mode"] == "auto")
     check("status accounts không còn cap", any(x["name"] == "tk1" and "cap" not in x for x in st["accounts"]))
-    check("status providers đủ 3 + enabled", len(st["providers"]) == 3 and all(p["enabled"] for p in st["providers"]))
+    check("status providers đủ 9 + 8 bật", len(st["providers"]) == 9 and sum(1 for p in st["providers"] if p["enabled"]) == 8)
     ok3, msg3 = eng.stop()
     check("engine.stop() dừng sạch", ok3 and not eng.running(), msg3)
 finally:
