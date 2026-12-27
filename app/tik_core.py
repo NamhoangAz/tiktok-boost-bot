@@ -1588,6 +1588,21 @@ class _LocalEzTurnstile:
             window._tsInteractive = false;
             window._tsAfter = false;
             window._tsTimeout = false;
+            window._tsQ = [];
+            window._tsResolve = null;
+            window._tsPush = function (o) {
+                if (o.ev === 'token') window._tsToken = o.token || '';
+                else if (o.ev === 'error') window._tsError = String(o.code || 'ERR');
+                else if (o.ev === 'before') window._tsInteractive = true;
+                else if (o.ev === 'after') window._tsAfter = true;
+                else if (o.ev === 'tmo') window._tsTimeout = true;
+                window._tsQ.push(o);
+                if (window._tsResolve) {
+                    const r = window._tsResolve;
+                    window._tsResolve = null;
+                    r(JSON.stringify(window._tsQ.shift()));
+                }
+            };
             try {
                 if (window._tsWidget && window.turnstile) window.turnstile.remove(window._tsWidget);
             } catch (e) {}
@@ -1602,13 +1617,13 @@ class _LocalEzTurnstile:
                     window._tsWidget = turnstile.render('#_ts_box', {
                         sitekey: '__SITEKEY__',
                         action: '__ACTION__',
-                        callback: function (t) { window._tsToken = t; },
-                        'error-callback': function (c) { window._tsError = String(c); },
-                        'before-interactive-callback': function () { window._tsInteractive = true; },
-                        'after-interactive-callback': function () { window._tsAfter = true; },
-                        'timeout-callback': function () { window._tsTimeout = true; }
+                        callback: function (t) { window._tsPush({ev: 'token', token: t}); },
+                        'error-callback': function (c) { window._tsPush({ev: 'error', code: String(c)}); },
+                        'before-interactive-callback': function () { window._tsPush({ev: 'before'}); },
+                        'after-interactive-callback': function () { window._tsPush({ev: 'after'}); },
+                        'timeout-callback': function () { window._tsPush({ev: 'tmo'}); }
                     });
-                } catch (e) { window._tsError = 'EX ' + e; }
+                } catch (e) { window._tsPush({ev: 'error', code: 'EX ' + e}); }
             };
             if (window.turnstile) {
                 window._tsLoad();
@@ -1616,13 +1631,29 @@ class _LocalEzTurnstile:
                 const s = document.createElement('script');
                 s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?onload=_tsLoad&render=explicit';
                 s.async = true;
-                s.onerror = function () { window._tsError = 'SCRIPT_LOAD_FAIL'; };
+                s.onerror = function () { window._tsPush({ev: 'error', code: 'SCRIPT_LOAD_FAIL'}); };
                 document.head.appendChild(s);
             }
         })()
         """.replace("__SITEKEY__", sitekey).replace("__ACTION__", action or "")
         await self._ev(page, inject)
 
+        # Cho su kien Turnstile qua 1 promise duy nhat thay vi poll CDP moi 0.5s:
+        # it evaluate -> bot nho heap tren Render, va bat after-interactive ngay khi callback chay.
+        wait_js = """
+        new Promise((resolve) => {
+            if (window._tsQ && window._tsQ.length) {
+                return resolve(JSON.stringify(window._tsQ.shift()));
+            }
+            let done = false;
+            const fin = (s) => { if (done) return; done = true; resolve(s); };
+            window._tsResolve = fin;
+            setTimeout(() => {
+                if (window._tsResolve === fin) window._tsResolve = null;
+                fin(JSON.stringify({ev: 'tick'}));
+            }, 20000);
+        })
+        """
         rect_js = """
         JSON.stringify((() => {
             const out = [];
@@ -1640,40 +1671,18 @@ class _LocalEzTurnstile:
             return out;
         })())
         """
-        state_js = (
-            "JSON.stringify({token: window._tsToken, error: window._tsError,"
-            " interactive: !!window._tsInteractive, after: !!window._tsAfter,"
-            " tmo: !!window._tsTimeout, vis: document.visibilityState,"
-            " focus: document.hasFocus()})"
-        )
-
-        started = time.time()
-        deadline = started + timeout
-        last_click = 0.0
-        last_reset = 0.0
-        clicks = 0
-        interactive_epoch = 0.0
-        after_epoch = 0.0
-        reaction_at = 0.0
-        misses = 0
-        trace: dict = {
-            "clicks": [],
-            "interactive_at": None,
-            "after_at": None,
-            "tmo_at": None,
-            "samples": [],
-            "err": "",
-            "errs": [],
-            "resets": [],
-            "click_x": None,
-            "click_y": None,
-            "click_rect": None,
-            "rects": [],
-            "mouse": None,
-            "fp": None,
-        }
-        self.last_diag = trace
-        # Fingerprint nhan dang may ?o (colorDepth 16, software GL, webdriver...) de chan doan 600010.
+        reset_js = """
+        (() => {
+            try {
+                window._tsQ = []; window._tsResolve = null;
+                window._tsToken = null; window._tsError = null;
+                window._tsInteractive = false; window._tsAfter = false; window._tsTimeout = false;
+                if (window.turnstile && window._tsWidget) { turnstile.reset(window._tsWidget); return 'ok'; }
+            } catch (e) { return 'EX ' + e; }
+            return 'no';
+        })()
+        """
+        # Fingerprint nhan dang may ao (colorDepth 16, software GL, webdriver...) de chan doan 600010.
         fp_js = """
         JSON.stringify((() => {
             let gl = '';
@@ -1698,50 +1707,137 @@ class _LocalEzTurnstile:
             };
         })())
         """
+
+        started = time.time()
+        deadline = started + timeout
+        last_reset = 0.0
+        clicks = 0
+        trace: dict = {
+            "clicks": [],
+            "interactive_at": None,
+            "after_at": None,
+            "tmo_at": None,
+            "samples": [],
+            "err": "",
+            "errs": [],
+            "resets": [],
+            "click_x": None,
+            "click_y": None,
+            "click_rect": None,
+            "rects": [],
+            "mouse": None,
+            "fp": None,
+            "evs": [],
+        }
+        self.last_diag = trace
         try:
             _fpr = await self._ev(page, fp_js)
             trace["fp"] = json.loads(_fpr) if _fpr else None
         except Exception:  # noqa: BLE001
             trace["fp"] = None
-        reset_js = """
-        (() => {
-            try {
-                window._tsToken = null; window._tsError = null;
-                window._tsInteractive = false; window._tsAfter = false; window._tsTimeout = false;
-                if (window.turnstile && window._tsWidget) { turnstile.reset(window._tsWidget); return 'ok'; }
-            } catch (e) { return 'EX ' + e; }
-            return 'no';
-        })()
-        """
+
+        async def _human_click(r: dict) -> list:
+            cx = float(r["x"]) + min(28.0, max(14.0, float(r["w"]) * 0.15))
+            cy = float(r["y"]) + float(r["h"]) / 2.0
+            trace["click_x"] = round(cx, 1)
+            trace["click_y"] = round(cy, 1)
+            trace["click_rect"] = [
+                round(float(r["x"]), 1),
+                round(float(r["y"]), 1),
+                round(float(r["w"]), 1),
+                round(float(r["h"]), 1),
+            ]
+            # Duong chuot kieu nguoi: diem xuat phat ngau nhien, bezier bac 2,
+            # 12-16 buoc co jitter, delay tung buoc, dung lai roi moi click.
+            sx = max(4.0, cx - random.uniform(80.0, 170.0))
+            sy = min(700.0, max(4.0, cy + random.uniform(16.0, 70.0)))
+            mx = (sx + cx) / 2.0 + random.uniform(-14.0, 14.0)
+            my = (sy + cy) / 2.0 + random.uniform(-22.0, 22.0)
+            steps = random.randint(12, 16)
+            await page.mouse_move(sx, sy)
+            await asyncio.sleep(random.uniform(0.06, 0.14))
+            for si in range(1, steps + 1):
+                t = si / float(steps)
+                bx = (1 - t) ** 2 * sx + 2 * (1 - t) * t * mx + t ** 2 * cx
+                by = (1 - t) ** 2 * sy + 2 * (1 - t) * t * my + t ** 2 * cy
+                if si < steps:
+                    bx += random.uniform(-1.2, 1.2)
+                    by += random.uniform(-1.2, 1.2)
+                await page.mouse_move(bx, by)
+                await asyncio.sleep(random.uniform(0.012, 0.045))
+            await asyncio.sleep(random.uniform(0.12, 0.26))
+            await page.mouse_click(cx, cy)
+            return [round(sx, 1), round(sy, 1), steps]
+
         while time.time() < deadline:
             if STOP.is_set():
                 raise _Stopped("Đã dừng")
-            raw = await self._ev(page, state_js)
             try:
-                st = json.loads(raw) if raw else {}
-            except Exception:
-                st = {}
+                raw = await asyncio.wait_for(
+                    self._ev(page, wait_js),
+                    timeout=max(1.0, min(30.0, deadline - time.time() + 1.0)),
+                )
+            except asyncio.TimeoutError:
+                continue
+            try:
+                ev = json.loads(raw) if raw else {}
+            except Exception:  # noqa: BLE001
+                ev = {}
+            kind = str(ev.get("ev") or "")
             now = time.time()
-            if st.get("token"):
+            if len(trace["evs"]) < 40:
+                trace["evs"].append([round(now - started, 1), kind, str(ev.get("code") or "")[:24]])
+            if kind == "token":
                 trace["token_at"] = round(now - started, 1)
-                return str(st["token"])
-            if st.get("interactive") and not interactive_epoch:
-                interactive_epoch = now
+                return str(ev.get("token") or "")
+            if kind == "before":
                 if trace["interactive_at"] is None:
                     trace["interactive_at"] = round(now - started, 1)
-            if st.get("after"):
-                if not after_epoch:
-                    after_epoch = now
-                    # Pause phan ung cua nguoi sau khi checkbox hien ra (0.45-1.1s)
-                    reaction_at = now + random.uniform(0.45, 1.1)
+                continue
+            if kind == "after":
                 if trace["after_at"] is None:
                     trace["after_at"] = round(now - started, 1)
-            if st.get("tmo") and trace["tmo_at"] is None:
-                trace["tmo_at"] = round(now - started, 1)
-            if st.get("error"):
-                err = str(st["error"])
-                trace["err"] = err
+                if clicks < 1:
+                    # Phan ung nguoi: cho 0.45-1.1s roi moi di chuyen chuot toi checkbox.
+                    await asyncio.sleep(random.uniform(0.45, 1.1))
+                    rects = []
+                    for _attempt in range(4):
+                        try:
+                            rr = await self._ev(page, rect_js)
+                            rects = json.loads(rr) if rr else []
+                        except Exception:  # noqa: BLE001
+                            rects = []
+                        if rects:
+                            break
+                        await asyncio.sleep(0.35)
+                    trace["rects"] = rects[:3]
+                    r = None
+                    for cand in rects:
+                        if float(cand.get("w", 0)) >= 120 and float(cand.get("h", 0)) >= 40:
+                            r = cand
+                            break
+                    if r is None and rects:
+                        r = rects[0]
+                    if r is None:
+                        # widget luon dat position:fixed top:12 left:12, 300x65
+                        r = {"x": 12.0, "y": 12.0, "w": 300.0, "h": 65.0}
+                    try:
+                        trace["mouse"] = await _human_click(r)
+                    except Exception as exc:  # noqa: BLE001
+                        trace["mouse"] = "ERR " + str(exc)[:80]
+                    clicks += 1
+                    trace["clicks"].append(round(now - started, 1))
+                continue
+            if kind == "tmo":
+                if trace["tmo_at"] is None:
+                    trace["tmo_at"] = round(now - started, 1)
+                continue
+            if kind == "tick":
+                continue
+            if kind == "error":
+                err = str(ev.get("code") or "")
                 now_s = round(now - started, 1)
+                trace["err"] = err
                 errs = trace["errs"]
                 if not errs or errs[-1][1] != err or now_s - errs[-1][0] > 1.0:
                     errs.append([now_s, err])
@@ -1756,8 +1852,7 @@ class _LocalEzTurnstile:
                     }.get(err, "")
                     raise RuntimeError(f"Turnstile lỗi {err}{(' — ' + desc) if desc else ''}")
                 # 600* / 300* = generic challenge failure (retryable, CF nghi bot).
-                # Render IP datacenter + CPU 0.15: de Turnstile auto-retry, chu dong reset()
-                # toi da 3 lan (moi lan 8s) de xin challenge moi.
+                # Chu dong reset() toi da 3 lan, moi lan cach >= 8s, de xin challenge moi.
                 if len(trace["resets"]) < 3 and (not trace["resets"] or now - last_reset > 8.0):
                     try:
                         await self._ev(page, reset_js)
@@ -1766,93 +1861,9 @@ class _LocalEzTurnstile:
                     last_reset = now
                     trace["resets"].append(now_s)
                     clicks = 0
-                    interactive_epoch = 0.0
-                    after_epoch = 0.0
-                    reaction_at = 0.0
-                    misses = 0
-                    last_click = 0.0
                     await asyncio.sleep(1.0)
                     continue
-            # Chi click SAU after-interactive-callback (checkbox da hien) + phan ung nguoi.
-            # Truoc day click khi moi before-interactive: luc do iframe chua render tren Render
-            # 0.15 CPU (rects rong -> click vao cho trong) roi challenge het han -> 600010.
-            if (
-                st.get("after")
-                and clicks < 1
-                and reaction_at
-                and now >= reaction_at
-            ):
-                rects = []
-                try:
-                    rr = await self._ev(page, rect_js)
-                    rects = json.loads(rr) if rr else []
-                except Exception:
-                    rects = []
-                trace["rects"] = rects[:3]
-                r = None
-                for cand in rects:
-                    if float(cand.get("w", 0)) >= 120 and float(cand.get("h", 0)) >= 40:
-                        r = cand
-                        break
-                if r is None and rects:
-                    r = rects[0]
-                if r is None:
-                    misses += 1
-                    if misses < 5:
-                        # iframe chua co trong DOM (Render cham): thu lai sau 0.6s
-                        reaction_at = now + 0.6
-                        await asyncio.sleep(0.3)
-                        continue
-                    cx, cy = 40.0, 44.5
-                else:
-                    trace["click_rect"] = [round(float(r["x"]), 1), round(float(r["y"]), 1), round(float(r["w"]), 1), round(float(r["h"]), 1)]
-                    cx = float(r["x"]) + min(28.0, max(14.0, float(r["w"]) * 0.15))
-                    cy = float(r["y"]) + float(r["h"]) / 2.0
-                trace["click_x"] = round(cx, 1)
-                trace["click_y"] = round(cy, 1)
-                try:
-                    # Duong chuot kieu nguoi: diem xuat phat ngau nhien, bezier bac 2,
-                    # 12-16 buoc, delay tung buoc + jitter nho, dung lai roi moi click.
-                    sx = max(4.0, cx - random.uniform(80.0, 170.0))
-                    sy = min(700.0, max(4.0, cy + random.uniform(16.0, 70.0)))
-                    mx = (sx + cx) / 2.0 + random.uniform(-14.0, 14.0)
-                    my = (sy + cy) / 2.0 + random.uniform(-22.0, 22.0)
-                    steps = random.randint(12, 16)
-                    await page.mouse_move(sx, sy)
-                    await asyncio.sleep(random.uniform(0.06, 0.14))
-                    for si in range(1, steps + 1):
-                        t = si / float(steps)
-                        bx = (1 - t) ** 2 * sx + 2 * (1 - t) * t * mx + t ** 2 * cx
-                        by = (1 - t) ** 2 * sy + 2 * (1 - t) * t * my + t ** 2 * cy
-                        if si < steps:
-                            bx += random.uniform(-1.2, 1.2)
-                            by += random.uniform(-1.2, 1.2)
-                        await page.mouse_move(bx, by)
-                        await asyncio.sleep(random.uniform(0.012, 0.045))
-                    await asyncio.sleep(random.uniform(0.12, 0.26))
-                    await page.mouse_click(cx, cy)
-                    trace["mouse"] = [round(sx, 1), round(sy, 1), steps]
-                except Exception as exc:  # noqa: BLE001
-                    trace["mouse"] = "ERR " + str(exc)[:60]
-                clicks += 1
-                last_click = now
-                trace["clicks"].append(round(now - started, 1))
-            if len(trace["samples"]) < 80 and (not trace["samples"] or now - trace["samples"][-1][0] > 3.0):
-                trace["samples"].append(
-                    [
-                        round(now - started, 1),
-                        bool(st.get("interactive")),
-                        bool(st.get("after")),
-                        str(st.get("error") or "")[:24],
-                        str(st.get("vis") or "")[:9],
-                        bool(st.get("focus")),
-                    ]
-                )
-            await asyncio.sleep(
-                0.35
-                if (st.get("after") and clicks < 1)
-                else (1.0 if (st.get("after") and not st.get("token")) else 0.5)
-            )
+                continue
         trace["timeout_s"] = round(float(timeout), 1)
         raise TimeoutError(f"Turnstile không có token sau {timeout:.0f}s")
 

@@ -305,6 +305,8 @@ def _bg_solve_start(sk: str, su: str, to: float) -> dict:
         t0 = time.time()
         try:
             sol = _make_solver()
+            with _BG_SOLVE_LOCK:
+                _BG_SOLVE["_sol"] = sol
             tok = sol.solve(sk, su or "https://example.com/", timeout=(to if to > 0 else None))
             test = {
                 "ok": bool(tok),
@@ -328,6 +330,8 @@ def _bg_solve_start(sk: str, su: str, to: float) -> dict:
                     sol.close()
                 except Exception:  # noqa: BLE001
                     pass
+            with _BG_SOLVE_LOCK:
+                _BG_SOLVE.pop("_sol", None)
         with _BG_SOLVE_LOCK:
             _BG_SOLVE["state"] = "done" if test.get("ok") else "failed"
             _BG_SOLVE["ended_at"] = time.time()
@@ -340,13 +344,32 @@ def _bg_solve_start(sk: str, su: str, to: float) -> dict:
 
 
 def _bg_solve_snapshot() -> dict:
-    d = dict(_BG_SOLVE)
+    with _BG_SOLVE_LOCK:
+        d = dict(_BG_SOLVE)
     d.pop("thread", None)
+    d.pop("_sol", None)
     t0 = d.get("started_at")
     if t0:
         end = d.get("ended_at") or time.time()
         d["elapsed_s"] = round(end - t0, 1)
     return d
+
+
+def _bg_live_diag(snap: dict) -> dict:
+    """Trace dang chay cua bg solve (de poll thay click/interactive/err truoc khi OOM)."""
+    if not snap or snap.get("state") != "running":
+        return snap
+    try:
+        import copy
+
+        with _BG_SOLVE_LOCK:
+            sol = _BG_SOLVE.get("_sol")
+        d = _solver_diag(sol)
+        if d is not None:
+            snap["live"] = copy.deepcopy(d)
+    except Exception:  # noqa: BLE001
+        pass
+    return snap
 
 
 def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve_to: float = 0.0, bg: bool = False) -> dict:
@@ -520,8 +543,8 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
         except Exception as e:  # noqa: BLE001
             info["browser_probe"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
 
-    info["code_ver"] = "nd+afterclick"
-    info["bg_solve"] = _bg_solve_snapshot()
+    info["code_ver"] = "nd+evwait"
+    info["bg_solve"] = _bg_live_diag(_bg_solve_snapshot())
     if solve_sk and info.get("enabled") and bg:
         info["bg_solve"] = _bg_solve_start(solve_sk, solve_su, solve_to)
         return info
