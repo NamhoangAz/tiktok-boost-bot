@@ -226,7 +226,71 @@ def _make_solver():
             return tik_core.TurnstileSolver(mode="off")
 
 
-def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve_to: float = 0.0) -> dict:
+_BG_SOLVE: dict = {"state": "idle", "test": None}
+_BG_SOLVE_LOCK = threading.Lock()
+
+
+def _bg_solve_start(sk: str, su: str, to: float) -> dict:
+    """Chạy solve nền để /diag trả ngay, poll được memory/tiến độ trong lúc Chrome chạy."""
+    with _BG_SOLVE_LOCK:
+        if _BG_SOLVE.get("state") == "running":
+            return _bg_solve_snapshot()
+        _BG_SOLVE.clear()
+        _BG_SOLVE.update(
+            {
+                "state": "running",
+                "started_at": time.time(),
+                "sk": sk[:24],
+                "su": su[:200],
+                "to": to,
+                "pid": os.getpid(),
+                "test": None,
+            }
+        )
+
+    def _run() -> None:
+        sol = None
+        t0 = time.time()
+        try:
+            sol = _make_solver()
+            tok = sol.solve(sk, su or "https://example.com/", timeout=(to if to > 0 else None))
+            test = {
+                "ok": bool(tok),
+                "ms": int((time.time() - t0) * 1000),
+                "token_len": len(tok or ""),
+                "token_prefix": (tok or "")[:10],
+                "backend": sol.backend,
+                "diag": getattr(getattr(sol, "_gh", None), "last_diag", None),
+            }
+        except Exception as e:  # noqa: BLE001
+            test = {
+                "ok": False,
+                "ms": int((time.time() - t0) * 1000),
+                "error": f"{type(e).__name__}: {e}"[:500],
+                "diag": getattr(getattr(sol, "_gh", None), "last_diag", None) if sol is not None else None,
+            }
+        with _BG_SOLVE_LOCK:
+            _BG_SOLVE["state"] = "done" if test.get("ok") else "failed"
+            _BG_SOLVE["ended_at"] = time.time()
+            _BG_SOLVE["test"] = test
+
+    th = threading.Thread(target=_run, name="bg-solve", daemon=True)
+    _BG_SOLVE["thread"] = th
+    th.start()
+    return _bg_solve_snapshot()
+
+
+def _bg_solve_snapshot() -> dict:
+    d = dict(_BG_SOLVE)
+    d.pop("thread", None)
+    t0 = d.get("started_at")
+    if t0:
+        end = d.get("ended_at") or time.time()
+        d["elapsed_s"] = round(end - t0, 1)
+    return d
+
+
+def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve_to: float = 0.0, bg: bool = False) -> dict:
     """Thông tin chẩn đoán solver Turnstile cho endpoint /diag (không chứa secret)."""
     from . import tik_core as _core
 
@@ -349,6 +413,11 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
                 pw.stop()
         except Exception as e:  # noqa: BLE001
             info["browser_probe"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
+
+    info["bg_solve"] = _bg_solve_snapshot()
+    if solve_sk and info.get("enabled") and bg:
+        info["bg_solve"] = _bg_solve_start(solve_sk, solve_su, solve_to)
+        return info
 
     if solve_sk and info.get("enabled"):
         sol = None
