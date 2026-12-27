@@ -47,47 +47,117 @@ def _reset_core() -> None:
 
 
 _XVFB_PROC = None
+_XVFB_DISPLAY = ""
+_XVFB_LOG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "xvfb.log")
+
+
+def _xvfb_sock(disp: str) -> str:
+    num = (disp or "").lstrip(":").split(".")[0]
+    return f"/tmp/.X11-unix/X{num}" if num else ""
+
+
+def _xvfb_alive(disp: str) -> bool:
+    """DISPLAY này có X server sống không (socket X11 tồn tại và tiến trình Xvfb của mình chưa chết)."""
+    if not disp:
+        return False
+    if _XVFB_PROC is not None and _XVFB_PROC.poll() is not None:
+        return False
+    sock = _xvfb_sock(disp)
+    return bool(sock) and os.path.exists(sock)
+
+
+def xvfb_status() -> dict:
+    """Trạng thái Xvfb cho /diag."""
+    st: dict = {
+        "display_env": os.getenv("DISPLAY") or "",
+        "display_ours": _XVFB_DISPLAY,
+        "proc_pid": getattr(_XVFB_PROC, "pid", None),
+        "proc_alive": bool(_XVFB_PROC is not None and _XVFB_PROC.poll() is None),
+        "proc_rc": _XVFB_PROC.poll() if _XVFB_PROC is not None else None,
+        "socket": os.path.exists(_xvfb_sock(os.getenv("DISPLAY") or _XVFB_DISPLAY)) if (_xvfb_sock(os.getenv("DISPLAY") or _XVFB_DISPLAY)) else False,
+        "log": _XVFB_LOG,
+        "log_tail": "",
+    }
+    try:
+        if os.path.exists(_XVFB_LOG):
+            with open(_XVFB_LOG, "r", encoding="utf-8", errors="replace") as f:
+                st["log_tail"] = f.read()[-1200:]
+    except Exception as e:  # noqa: BLE001
+        st["log_tail"] = f"{type(e).__name__}: {e}"
+    return st
 
 
 def ensure_virtual_display() -> str:
-    """Linux không có DISPLAY (Render): bật Xvfb :99 để Chrome chạy headful.
+    """Linux không có DISPLAY (Render): bật Xvfb để Chrome chạy headful.
 
     Turnstile chặn Chromium headless (local test: headless=True timeout, headful 7s ra token),
     nên trên server phải có màn hình ảo. Render runtime Debian có sẵn /usr/bin/Xvfb.
+    Tự bật lại nếu Xvfb chết giữa chừng; ghi log ra data/xvfb.log để /diag đọc.
     """
-    global _XVFB_PROC
+    global _XVFB_PROC, _XVFB_DISPLAY
     if os.name == "nt":
         return (os.getenv("DISPLAY") or "").strip()
     cur = (os.getenv("DISPLAY") or "").strip()
-    if cur:
+    if cur and _xvfb_alive(cur):
         return cur
     xvfb = shutil.which("Xvfb") or ("/usr/bin/Xvfb" if os.path.isfile("/usr/bin/Xvfb") else "")
     if not xvfb:
+        os.environ.pop("DISPLAY", None)
         return ""
-    disp = ":99"
-    sock = "/tmp/.X11-unix/X99"
     try:
         os.makedirs("/tmp/.X11-unix", exist_ok=True)
     except Exception:
         pass
-    if not os.path.exists(sock) and _XVFB_PROC is None:
+    for num in (99, 98, 97):
+        disp = f":{num}"
+        sock = f"/tmp/.X11-unix/X{num}"
+        lock = f"/tmp/.X{num}-lock"
+        # dọn socket/lock của lần chạy trước đã chết (chỉ khi không phải X ngoài đang sống)
+        if _XVFB_PROC is not None and _XVFB_PROC.poll() is not None:
+            for p in (sock, lock):
+                try:
+                    os.unlink(p)
+                except Exception:
+                    pass
+        if os.path.exists(sock):
+            # không có tiến trình của mình nhưng socket tồn tại: coi như X ngoài (vd xvfb-run)
+            if _XVFB_PROC is None:
+                os.environ["DISPLAY"] = disp
+                _XVFB_DISPLAY = disp
+                return disp
+            continue
+        try:
+            os.makedirs(os.path.dirname(_XVFB_LOG), exist_ok=True)
+            logf = open(_XVFB_LOG, "ab")
+        except Exception:
+            logf = subprocess.DEVNULL
         try:
             _XVFB_PROC = subprocess.Popen(
                 [xvfb, disp, "-screen", "0", "1280x900x24", "-ac", "-nolisten", "tcp"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=logf,
+                stderr=logf,
                 start_new_session=True,
             )
         except Exception:
             _XVFB_PROC = None
-    deadline = time.time() + 6.0
-    while time.time() < deadline:
-        if os.path.exists(sock):
-            os.environ["DISPLAY"] = disp
-            return disp
-        if _XVFB_PROC is not None and _XVFB_PROC.poll() is not None:
-            break
-        time.sleep(0.15)
+            continue
+        finally:
+            try:
+                if logf is not subprocess.DEVNULL:
+                    logf.close()
+            except Exception:
+                pass
+        _XVFB_DISPLAY = disp
+        deadline = time.time() + 6.0
+        while time.time() < deadline:
+            if os.path.exists(sock) and _XVFB_PROC.poll() is None:
+                os.environ["DISPLAY"] = disp
+                return disp
+            if _XVFB_PROC.poll() is not None:
+                break
+            time.sleep(0.15)
+        # Xvfb chết -> thử display kế tiếp
+    os.environ.pop("DISPLAY", None)
     return ""
 
 
@@ -96,10 +166,9 @@ def _solver_headless() -> bool:
     raw = (os.getenv("TIK_TURNSTILE_HEADLESS") or "").strip().lower()
     if raw:
         return raw in ("1", "true", "yes", "on")
-    if os.name != "nt" and not (os.getenv("DISPLAY") or "").strip():
-        if ensure_virtual_display():
-            return False
-        return True
+    if os.name != "nt":
+        disp = ensure_virtual_display()
+        return not bool(disp)
     return False
 
 
@@ -202,6 +271,7 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
             "usr_bin_writable": os.access("/usr/bin", os.W_OK),
             "project_writable": os.access(os.getcwd(), os.W_OK),
             "os_release": "",
+            "xvfb_status": xvfb_status(),
         }
         try:
             with open("/etc/os-release", encoding="utf-8") as _f:
