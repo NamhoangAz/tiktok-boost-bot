@@ -5,7 +5,7 @@ import sys
 import time
 
 from . import config
-from .engine import BoostEngine
+from .engine import BoostEngine, ensure_virtual_display
 from .store import Store
 
 
@@ -16,6 +16,9 @@ def main() -> int:
         f"bot={'có token' if config.BOT_TOKEN else 'THIẾU BOT_TOKEN'}",
         flush=True,
     )
+    disp = ensure_virtual_display()
+    if disp:
+        print(f"[main] màn hình ảo Xvfb DISPLAY={disp} (Chrome headful cho Turnstile)", flush=True)
     store = Store()
     engine = BoostEngine(store)
 

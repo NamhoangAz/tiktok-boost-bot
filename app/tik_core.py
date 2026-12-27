@@ -1919,7 +1919,12 @@ class _PatchrightTurnstile:
 
         args = ["--window-size=1280,900", "--mute-audio"]
         if os.name != "nt":
-            args += ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+            args += [
+                "--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+                "--disable-extensions", "--no-first-run", "--disable-background-networking",
+                "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding", "--disable-features=CalculateNativeWinOcclusion",
+            ]
         if self.hidden:
             args += ["--window-position=-32000,-32000", "--window-size=1280,900"]
         launch_kw: dict = {"headless": self.headless, "args": args}

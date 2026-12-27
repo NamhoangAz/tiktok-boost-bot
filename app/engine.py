@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -44,12 +46,61 @@ def _reset_core() -> None:
     tik_core.LIVE_MODE = False
 
 
+_XVFB_PROC = None
+
+
+def ensure_virtual_display() -> str:
+    """Linux không có DISPLAY (Render): bật Xvfb :99 để Chrome chạy headful.
+
+    Turnstile chặn Chromium headless (local test: headless=True timeout, headful 7s ra token),
+    nên trên server phải có màn hình ảo. Render runtime Debian có sẵn /usr/bin/Xvfb.
+    """
+    global _XVFB_PROC
+    if os.name == "nt":
+        return (os.getenv("DISPLAY") or "").strip()
+    cur = (os.getenv("DISPLAY") or "").strip()
+    if cur:
+        return cur
+    xvfb = shutil.which("Xvfb") or ("/usr/bin/Xvfb" if os.path.isfile("/usr/bin/Xvfb") else "")
+    if not xvfb:
+        return ""
+    disp = ":99"
+    sock = "/tmp/.X11-unix/X99"
+    try:
+        os.makedirs("/tmp/.X11-unix", exist_ok=True)
+    except Exception:
+        pass
+    if not os.path.exists(sock) and _XVFB_PROC is None:
+        try:
+            _XVFB_PROC = subprocess.Popen(
+                [xvfb, disp, "-screen", "0", "1280x900x24", "-ac", "-nolisten", "tcp"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:
+            _XVFB_PROC = None
+    deadline = time.time() + 6.0
+    while time.time() < deadline:
+        if os.path.exists(sock):
+            os.environ["DISPLAY"] = disp
+            return disp
+        if _XVFB_PROC is not None and _XVFB_PROC.poll() is not None:
+            break
+        time.sleep(0.15)
+    return ""
+
+
 def _solver_headless() -> bool:
     """Mặc định headless khi chạy server Linux không có DISPLAY (Render); env TIK_TURNSTILE_HEADLESS ghi đè."""
     raw = (os.getenv("TIK_TURNSTILE_HEADLESS") or "").strip().lower()
     if raw:
         return raw in ("1", "true", "yes", "on")
-    return os.name != "nt" and not (os.getenv("DISPLAY") or "").strip()
+    if os.name != "nt" and not (os.getenv("DISPLAY") or "").strip():
+        if ensure_virtual_display():
+            return False
+        return True
+    return False
 
 
 _SOLVER_ATTEMPTS: list[str] = []
@@ -65,7 +116,9 @@ def _make_solver():
             ezsolver_url=(os.getenv("EZSOLVER_URL") or "").strip(),
             timeout=float(os.getenv("TIK_TURNSTILE_TIMEOUT") or "60"),
             headless=_solver_headless(),
-            hidden=(os.getenv("TIK_TURNSTILE_SHOW") or "").strip().lower() not in ("1", "true", "yes", "on"),
+            # Linux có DISPLAY (kể cả Xvfb ảo) thì để cửa sổ trên màn hình ảo, không đẩy ra -32000
+            hidden=(os.getenv("TIK_TURNSTILE_SHOW") or "").strip().lower() not in ("1", "true", "yes", "on")
+            and not (os.name != "nt" and bool((os.getenv("DISPLAY") or "").strip())),
             workers=int(os.getenv("TIK_TURNSTILE_WORKERS") or "0"),
         )
     except Exception as e:  # noqa: BLE001
@@ -107,6 +160,7 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "") -> di
         },
         "mode": mode,
         "headless": _solver_headless(),
+        "display_after": os.getenv("DISPLAY"),
         "patchright_available": _core._patchright_available(),
         "camoufox_available": _core._camoufox_available(),
     }
