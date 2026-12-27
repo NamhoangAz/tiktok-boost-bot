@@ -1653,6 +1653,9 @@ class _LocalEzTurnstile:
         last_reset = 0.0
         clicks = 0
         interactive_epoch = 0.0
+        after_epoch = 0.0
+        reaction_at = 0.0
+        misses = 0
         trace: dict = {
             "clicks": [],
             "interactive_at": None,
@@ -1664,7 +1667,9 @@ class _LocalEzTurnstile:
             "resets": [],
             "click_x": None,
             "click_y": None,
+            "click_rect": None,
             "rects": [],
+            "mouse": None,
             "fp": None,
         }
         self.last_diag = trace
@@ -1724,8 +1729,13 @@ class _LocalEzTurnstile:
                 interactive_epoch = now
                 if trace["interactive_at"] is None:
                     trace["interactive_at"] = round(now - started, 1)
-            if st.get("after") and trace["after_at"] is None:
-                trace["after_at"] = round(now - started, 1)
+            if st.get("after"):
+                if not after_epoch:
+                    after_epoch = now
+                    # Pause phan ung cua nguoi sau khi checkbox hien ra (0.45-1.1s)
+                    reaction_at = now + random.uniform(0.45, 1.1)
+                if trace["after_at"] is None:
+                    trace["after_at"] = round(now - started, 1)
             if st.get("tmo") and trace["tmo_at"] is None:
                 trace["tmo_at"] = round(now - started, 1)
             if st.get("error"):
@@ -1757,16 +1767,20 @@ class _LocalEzTurnstile:
                     trace["resets"].append(now_s)
                     clicks = 0
                     interactive_epoch = 0.0
+                    after_epoch = 0.0
+                    reaction_at = 0.0
+                    misses = 0
                     last_click = 0.0
                     await asyncio.sleep(1.0)
                     continue
-            # Chi click khi widget bao can tuong tac (before-interactive-callback) va
-            # cho ~1.5s de UI checkbox hien ra (Render 0.15 CPU: callback bat truoc khi UI ve xong).
+            # Chi click SAU after-interactive-callback (checkbox da hien) + phan ung nguoi.
+            # Truoc day click khi moi before-interactive: luc do iframe chua render tren Render
+            # 0.15 CPU (rects rong -> click vao cho trong) roi challenge het han -> 600010.
             if (
-                st.get("interactive")
+                st.get("after")
                 and clicks < 1
-                and interactive_epoch
-                and now >= interactive_epoch + 1.5
+                and reaction_at
+                and now >= reaction_at
             ):
                 rects = []
                 try:
@@ -1775,28 +1789,51 @@ class _LocalEzTurnstile:
                 except Exception:
                     rects = []
                 trace["rects"] = rects[:3]
-                if rects:
+                r = None
+                for cand in rects:
+                    if float(cand.get("w", 0)) >= 120 and float(cand.get("h", 0)) >= 40:
+                        r = cand
+                        break
+                if r is None and rects:
                     r = rects[0]
+                if r is None:
+                    misses += 1
+                    if misses < 5:
+                        # iframe chua co trong DOM (Render cham): thu lai sau 0.6s
+                        reaction_at = now + 0.6
+                        await asyncio.sleep(0.3)
+                        continue
+                    cx, cy = 40.0, 44.5
+                else:
+                    trace["click_rect"] = [round(float(r["x"]), 1), round(float(r["y"]), 1), round(float(r["w"]), 1), round(float(r["h"]), 1)]
                     cx = float(r["x"]) + min(28.0, max(14.0, float(r["w"]) * 0.15))
                     cy = float(r["y"]) + float(r["h"]) / 2.0
-                else:
-                    cx, cy = 38.0, 44.0
                 trace["click_x"] = round(cx, 1)
                 trace["click_y"] = round(cy, 1)
                 try:
-                    # Di chuyen chuot nhieu buoc co jitter thay vi nhay 1 buoc (tin hieu nguoi).
-                    await page.mouse_move(cx - 90, cy + 24)
-                    await asyncio.sleep(0.05)
-                    for si in range(1, 9):
-                        fx = (cx - 90) + (90.0 * si / 8.0) + (2.0 if si % 2 else -2.0)
-                        fy = (cy + 24) + (-24.0 * si / 8.0) + (1.5 if si % 3 else -1.5)
-                        await page.mouse_move(fx, fy)
-                        await asyncio.sleep(0.04)
-                    await page.mouse_move(cx, cy)
-                    await asyncio.sleep(0.12)
+                    # Duong chuot kieu nguoi: diem xuat phat ngau nhien, bezier bac 2,
+                    # 12-16 buoc, delay tung buoc + jitter nho, dung lai roi moi click.
+                    sx = max(4.0, cx - random.uniform(80.0, 170.0))
+                    sy = min(700.0, max(4.0, cy + random.uniform(16.0, 70.0)))
+                    mx = (sx + cx) / 2.0 + random.uniform(-14.0, 14.0)
+                    my = (sy + cy) / 2.0 + random.uniform(-22.0, 22.0)
+                    steps = random.randint(12, 16)
+                    await page.mouse_move(sx, sy)
+                    await asyncio.sleep(random.uniform(0.06, 0.14))
+                    for si in range(1, steps + 1):
+                        t = si / float(steps)
+                        bx = (1 - t) ** 2 * sx + 2 * (1 - t) * t * mx + t ** 2 * cx
+                        by = (1 - t) ** 2 * sy + 2 * (1 - t) * t * my + t ** 2 * cy
+                        if si < steps:
+                            bx += random.uniform(-1.2, 1.2)
+                            by += random.uniform(-1.2, 1.2)
+                        await page.mouse_move(bx, by)
+                        await asyncio.sleep(random.uniform(0.012, 0.045))
+                    await asyncio.sleep(random.uniform(0.12, 0.26))
                     await page.mouse_click(cx, cy)
-                except Exception:  # noqa: BLE001
-                    pass
+                    trace["mouse"] = [round(sx, 1), round(sy, 1), steps]
+                except Exception as exc:  # noqa: BLE001
+                    trace["mouse"] = "ERR " + str(exc)[:60]
                 clicks += 1
                 last_click = now
                 trace["clicks"].append(round(now - started, 1))
@@ -1811,7 +1848,11 @@ class _LocalEzTurnstile:
                         bool(st.get("focus")),
                     ]
                 )
-            await asyncio.sleep(1.0 if (st.get("after") and not st.get("token")) else 0.5)
+            await asyncio.sleep(
+                0.35
+                if (st.get("after") and clicks < 1)
+                else (1.0 if (st.get("after") and not st.get("token")) else 0.5)
+            )
         trace["timeout_s"] = round(float(timeout), 1)
         raise TimeoutError(f"Turnstile không có token sau {timeout:.0f}s")
 
