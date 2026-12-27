@@ -266,7 +266,7 @@ def _bg_solve_start(sk: str, su: str, to: float) -> dict:
             test = {
                 "ok": False,
                 "ms": int((time.time() - t0) * 1000),
-                "error": f"{type(e).__name__}: {e}"[:500],
+                "error": f"{type(e).__name__}: {e}"[:2500],
                 "diag": getattr(getattr(sol, "_gh", None), "last_diag", None) if sol is not None else None,
             }
         with _BG_SOLVE_LOCK:
@@ -442,7 +442,7 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
         except Exception as e:  # noqa: BLE001
             info["solve_test"] = {
                 "ok": False,
-                "error": f"{type(e).__name__}: {e}"[:500],
+                "error": f"{type(e).__name__}: {e}"[:2500],
                 "diag": getattr(getattr(sol, "_gh", None), "last_diag", None) if sol is not None else None,
             }
     return info

@@ -1929,9 +1929,22 @@ class _PatchrightTurnstile:
             ]
             # Render free chi 512MB/0.15 CPU: Chrome headful (browser+renderer+gpu+utility) ~360MB
             # cong Python ~150MB -> vuot memory.max, instance bi restart giua luc giai.
-            # Single-process + no-zygote gop renderer vao browser, giam manh RSS.
+            # (--single-process lam crash browser luc new_page -> khong dung.)
+            # Gop GPU/network service vao browser, gioi han heap V8, giam feature nen.
             if (os.getenv("TIK_TURNSTILE_LOWMEM") or "1").strip().lower() not in ("0", "false", "no", "off"):
-                args += ["--single-process", "--no-zygote", "--js-flags=--max-old-space-size=128"]
+                args += [
+                    "--in-process-gpu",
+                    "--enable-features=NetworkServiceInProcess",
+                    "--renderer-process-limit=1",
+                    "--process-per-site",
+                    "--js-flags=--max-old-space-size=128 --max-semi-space-size=8",
+                    "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,GeometryOnlyCaptureOnRender,InterestFeedContentSuggestions,AutofillServerCommunication,CalculateNativeWinOcclusion",
+                    "--disable-component-extensions-with-background-pages",
+                    "--disable-client-side-phishing-detection",
+                    "--disable-sync",
+                    "--disable-default-apps",
+                    "--metrics-recording-only",
+                ]
         if self.hidden:
             args += ["--window-position=-32000,-32000", "--window-size=1280,900"]
         launch_kw: dict = {"headless": self.headless, "args": args}
