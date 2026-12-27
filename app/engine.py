@@ -85,7 +85,7 @@ def _make_solver():
             return tik_core.TurnstileSolver(mode="off")
 
 
-def diag_info(probe: bool = False) -> dict:
+def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "") -> dict:
     """Thông tin chẩn đoán solver Turnstile cho endpoint /diag (không chứa secret)."""
     from . import tik_core as _core
 
@@ -98,6 +98,7 @@ def diag_info(probe: bool = False) -> dict:
             "TIK_TURNSTILE_HEADLESS": os.getenv("TIK_TURNSTILE_HEADLESS"),
             "TIK_TURNSTILE_WORKERS": os.getenv("TIK_TURNSTILE_WORKERS"),
             "TIK_TURNSTILE_TIMEOUT": os.getenv("TIK_TURNSTILE_TIMEOUT"),
+            "PLAYWRIGHT_BROWSERS_PATH": os.getenv("PLAYWRIGHT_BROWSERS_PATH"),
             "DISPLAY": bool((os.getenv("DISPLAY") or "").strip()),
             "RENDER": os.getenv("RENDER"),
             "RENDER_SERVICE_ID": os.getenv("RENDER_SERVICE_ID"),
@@ -150,6 +151,21 @@ def diag_info(probe: bool = False) -> dict:
                 pw.stop()
         except Exception as e:  # noqa: BLE001
             info["browser_probe"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
+
+    if solve_sk and info.get("enabled"):
+        try:
+            t0 = time.time()
+            sol = _make_solver()
+            tok = sol.solve(solve_sk, solve_su or "https://example.com/")
+            info["solve_test"] = {
+                "ok": bool(tok),
+                "ms": int((time.time() - t0) * 1000),
+                "token_len": len(tok or ""),
+                "token_prefix": (tok or "")[:10],
+                "backend": sol.backend,
+            }
+        except Exception as e:  # noqa: BLE001
+            info["solve_test"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:500]}
     return info
 
 

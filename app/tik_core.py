@@ -2017,6 +2017,9 @@ class TurnstileSolver:
         self.last_ms = 0.0
         self.requested_mode = (mode or "auto").strip().lower()
         self.backend = self._pick_backend(self.requested_mode)
+        # Mỗi lần giải patchright mở 1 Chromium (~250-350MB RAM): xếp hàng theo workers
+        # để nhiều provider cùng gọi human_check không OOM instance 512MB (Render free).
+        self._solve_sem = threading.Semaphore(max(1, int(self.workers or 1)))
 
     def _pick_backend(self, mode: str) -> str:
         if mode == "off":
@@ -2081,10 +2084,11 @@ class TurnstileSolver:
         if self.backend == "patchright":
             if self._gh is None:
                 self._gh = _PatchrightTurnstile(timeout=self.timeout, headless=self.headless, hidden=self.hidden)
-            try:
-                tok = self._gh.solve(sitekey, siteurl, action, proxy=proxy, timeout=self.timeout)
-            finally:
-                self.last_ms = float(getattr(self._gh, "last_ms", 0.0) or 0.0)
+            with self._solve_sem:
+                try:
+                    tok = self._gh.solve(sitekey, siteurl, action, proxy=proxy, timeout=self.timeout)
+                finally:
+                    self.last_ms = float(getattr(self._gh, "last_ms", 0.0) or 0.0)
             return tok
         if self.backend == "camoufox":
             try:

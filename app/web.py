@@ -18,12 +18,16 @@ class _HealthHandler(BaseHTTPRequestHandler):
             return
         if path == "/diag":
             import json
+            from urllib.parse import parse_qs
 
-            probe = "probe=1" in (self.path.split("?", 1)[1] if "?" in self.path else "")
+            qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+            probe = (qs.get("probe") or [""])[0].lower() in ("1", "true", "yes")
+            solve_sk = (qs.get("sk") or [""])[0].strip()
+            solve_su = (qs.get("su") or [""])[0].strip()
             try:
                 from .engine import diag_info
 
-                data = diag_info(probe=probe)
+                data = diag_info(probe=probe, solve_sk=solve_sk, solve_su=solve_su)
             except Exception as e:  # noqa: BLE001
                 data = {"error": f"{type(e).__name__}: {e}"}
             body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")

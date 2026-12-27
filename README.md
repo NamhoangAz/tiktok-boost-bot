@@ -44,6 +44,7 @@ Biến môi trường (không bắt buộc tất cả):
 | `TIK_TURNSTILE_WORKERS` | Số cửa sổ Chrome giải song song, `0` = tự tính | `0` |
 | `CAPMONSTER_API_KEY` | Key CapMonster Cloud (khi `TIK_TURNSTILE=capmonster` hoặc `auto`) | trống |
 | `EZSOLVER_URL` | URL EzSolver service (khi `TIK_TURNSTILE=ez-service` hoặc `auto`) | trống |
+| `PLAYWRIGHT_BROWSERS_PATH` | Đặt `0` trên Render để Chromium của patchright nằm trong package (site-packages, persist qua build → runtime) thay vì `~/.cache` (mất sau build) | trống |
 
 - `BOT_TOKEN` **không bao giờ** được ghi vào repo/file công khai. Khi chạy trên máy này, `scripts/start_local.ps1` lưu token vào `data/bot_token.txt` (thư mục `data/` đã nằm trong `.gitignore`) và `watchdog` đọc lại từ đó sau khi reboot.
 - Admin mặc định trong `app/config.py`: `DEFAULT_ADMINS = "8249205817,8898990568"` (chủ bot `8249205817`).
@@ -54,6 +55,7 @@ Biến môi trường (không bắt buộc tất cả):
 ## 2. Chạy nhanh
 
 Yêu cầu: Python 3.10+ (Render dùng 3.12.7). Trên Render, `render.yaml` cài sẵn `patchright` + Chromium (`python -m patchright install chromium`) để giải Turnstile headless; vẫn có thể dùng CapMonster (`CAPMONSTER_API_KEY`) / EzSolver service (`EZSOLVER_URL`) / tắt bằng `TIK_TURNSTILE=off`.
+Lưu ý Render: phải có `PLAYWRIGHT_BROWSERS_PATH=0` (Chromium nằm trong site-packages, persist qua build → runtime; `~/.cache/ms-playwright` của bước build KHÔNG có ở runtime) và không đặt `TIK_TURNSTILE=off` (để `auto`/trống). Solver `patchright` xếp hàng 1 Chromium/lần theo `TIK_TURNSTILE_WORKERS` để không OOM instance free 512MB. Kiểm tra: `GET /diag?probe=1` (thêm `&sk=<sitekey>&su=<page_url>` để thử giải thật).
 
 ```powershell
 python -m pip install -r requirements.txt

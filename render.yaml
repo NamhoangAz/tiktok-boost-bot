@@ -23,6 +23,10 @@ services:
         value: "8249205817,8898990568"
       - key: DATA_DIR
         value: ./data
+      - key: TIK_TURNSTILE
+        value: auto
+      - key: PLAYWRIGHT_BROWSERS_PATH
+        value: "0"
     # Render free khong co dia ban vung: du lieu trong ./data mat khi deploy/restart.
     # Muon giu data/accounts/targets/users lau dai: nang plan Starter (hoac cao hon),
     # bo comment khoi disk duoi day va doi DATA_DIR thanh /var/data.
