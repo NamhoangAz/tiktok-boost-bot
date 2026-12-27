@@ -278,6 +278,29 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
                 sysinfo["os_release"] = _f.read()[:300]
         except Exception:
             pass
+        try:
+            import hashlib as _hl
+
+            _blk = b"x" * 65536
+            _t0 = time.perf_counter()
+            _h = _hl.sha256()
+            for _ in range(40):
+                _h.update(_blk)
+                _h.digest()
+            sysinfo["cpu_bench_ms"] = round((time.perf_counter() - _t0) * 1000.0, 1)
+        except Exception:
+            pass
+        try:
+            with open("/proc/meminfo", encoding="utf-8") as _f:
+                sysinfo["meminfo"] = " | ".join(_f.read().splitlines()[:4])
+        except Exception:
+            pass
+        for _cg in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/cpu.max"):
+            try:
+                with open(_cg, encoding="utf-8") as _f:
+                    sysinfo[os.path.basename(_cg)] = _f.read().strip()[:120]
+            except Exception:
+                pass
         info["sys"] = sysinfo
     except Exception as e:  # noqa: BLE001
         info["sys"] = {"error": f"{type(e).__name__}: {e}"}

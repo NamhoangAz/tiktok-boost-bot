@@ -1967,6 +1967,7 @@ class _PatchrightTurnstile:
                 d["url"] = page.url
                 d["title"] = page.title()
                 d["turnstile_js"] = page.evaluate("typeof window.turnstile")
+                d["vis"] = page.evaluate("document.visibilityState + '|' + document.hasFocus()")
                 d["body_text"] = (page.inner_text("body") or "")[:400]
                 d["frames"] = [f.url[:180] for f in page.frames if f.url and f.url != "about:blank"][:8]
                 el = page.query_selector("[name=cf-turnstile-response]")
@@ -2000,7 +2001,12 @@ class _PatchrightTurnstile:
         try:
             pw = sync_playwright().start()
             browser = pw.chromium.launch(**launch_kw)
-            page = browser.new_page()
+            # Render free 0.1 CPU: thu nhỏ cửa sổ + tắt animation (spinner) để đỡ rasterize phần mềm
+            page = browser.new_page(viewport={"width": 480, "height": 260})
+            try:
+                page.emulate_media(reduced_motion="reduce")
+            except Exception:
+                pass
             page.on("console", lambda m: console_msgs.append(f"{m.type}: {(m.text or '')[:200]}"))
             page.on("pageerror", lambda e: page_errors.append(str(e)[:200]))
             page.on("requestfailed", lambda r: failed_log.append(f"{r.url[:150]} :: {r.failure}"))
