@@ -801,6 +801,16 @@ def normalize_proxy(raw: str) -> str | None:
     return f"http://{s}"
 
 
+def env_proxy() -> str | None:
+    """Proxy egress mặc định từ env TIK_PROXY (đặt trên Render — không cần sửa code/commit creds).
+
+    Dùng khi account không có proxy riêng: Endpoint, human_check (patchright) và /api/token
+    đều đi cùng 1 IP dân cư. Trống -> None (giữ hành vi cũ).
+    """
+    raw = (os.getenv("TIK_PROXY") or "").strip()
+    return normalize_proxy(raw) if raw else None
+
+
 def read_proxies(path: str | None) -> list[str]:
     if not path or not os.path.exists(path):
         return []
@@ -2757,12 +2767,15 @@ class TurnstileSolver:
         workers: int = 0,
         spoof: str = "win",
         use_warp: bool = True,
+        proxy: str | None = None,
     ):
         self.timeout = float(timeout)
         self.headless = bool(headless)
         self.hidden = bool(hidden)
         self.spoof = _spoof_mode(spoof)
         self.use_warp = bool(use_warp)
+        # Proxy mặc định cho mọi lần solve (vd env TIK_PROXY trên Render); call-site truyền proxy riêng thì ghi đè
+        self.proxy = proxy or env_proxy()
         w = int(workers or 0)
         self.workers = w if w > 0 else _auto_turnstile_workers()
         self.capmonster_key = (capmonster_key or "").strip()
@@ -2854,6 +2867,8 @@ class TurnstileSolver:
             raise RuntimeError("Turnstile solver đang tắt (--turnstile off)")
         if not _is_turnstile_sitekey(sitekey):
             raise RuntimeError(f"sitekey Turnstile không hợp lệ: {sitekey!r}")
+        if proxy is None:
+            proxy = self.proxy
         self.last_ms = 0.0
         if self.backend == "patchright":
             if self._gh is None:
@@ -3145,7 +3160,8 @@ class Endpoint:
         hc_solver: "TurnstileSolver | None" = None,
     ):
         self.base, self.timeout = base.rstrip("/"), timeout
-        self.proxy = proxy
+        # Proxy egress: ưu tiên proxy riêng của account; trống thì lấy env TIK_PROXY (Render env)
+        self.proxy = proxy or env_proxy()
         self.hc_solver = hc_solver
         self.s = requests.Session()
         self.s.trust_env = False
@@ -3153,8 +3169,8 @@ class Endpoint:
         self.s.headers.update(origin=self.base, referer=self.base + default_referer)
         if cookie.strip():
             self.s.headers["cookie"] = cookie.strip()
-        if proxy:
-            self.s.proxies.update({"http": proxy, "https": proxy})
+        if self.proxy:
+            self.s.proxies.update({"http": self.proxy, "https": self.proxy})
         ad = HTTPAdapter(pool_connections=pool, pool_maxsize=pool, max_retries=0)
         self.s.mount("https://", ad)
         self.s.mount("http://", ad)

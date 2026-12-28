@@ -129,6 +129,27 @@ check("reload bỏ dòng lỗi", [x.name for x in ab2.list()] == ["leo9"])
 check("clear trả số lượng đã xoá", ab2.clear() == 1 and ab2.list() == [])
 
 # =====================================================================
+section("2b. env proxy TIK_PROXY — egress mặc định cho Endpoint + solver")
+_old_tpx = os.environ.pop("TIK_PROXY", None)
+check("env_proxy trống -> None", tik_core.env_proxy() is None)
+os.environ["TIK_PROXY"] = "1.2.3.4:8000:u:p"
+check("env_proxy normalize ip:port:user:pass", tik_core.env_proxy() == "http://u:p@1.2.3.4:8000", str(tik_core.env_proxy()))
+_ep_env = tik_core.Endpoint("https://tikfollowers.com")
+check("Endpoint lấy proxy từ env TIK_PROXY", _ep_env.proxy == "http://u:p@1.2.3.4:8000", str(_ep_env.proxy))
+check("session Endpoint có proxies env", _ep_env.s.proxies.get("https") == "http://u:p@1.2.3.4:8000", str(_ep_env.s.proxies))
+_ep_own = tik_core.Endpoint("https://tikfollowers.com", proxy="http://9.9.9.9:1")
+check("proxy riêng của account ghi đè env", _ep_own.proxy == "http://9.9.9.9:1", str(_ep_own.proxy))
+_sol_env = tik_core.TurnstileSolver(mode="off")
+check("TurnstileSolver lấy proxy từ env TIK_PROXY", _sol_env.proxy == "http://u:p@1.2.3.4:8000", str(_sol_env.proxy))
+_sol_own = tik_core.TurnstileSolver(mode="off", proxy="http://8.8.8.8:2")
+check("TurnstileSolver proxy riêng ghi đè env", _sol_own.proxy == "http://8.8.8.8:2", str(_sol_own.proxy))
+if _old_tpx is None:
+    os.environ.pop("TIK_PROXY", None)
+else:
+    os.environ["TIK_PROXY"] = _old_tpx
+check("dọn TIK_PROXY sau test", "TIK_PROXY" not in os.environ)
+
+# =====================================================================
 section("3. rules — quy tắc, không còn hạn mức ngày")
 r = Rules()
 check("mặc định workers/concurrency/pace", (r.workers, r.concurrency, r.pace) == (8, 2, 1.5), str((r.workers, r.concurrency, r.pace)))

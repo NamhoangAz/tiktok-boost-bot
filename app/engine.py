@@ -416,7 +416,7 @@ def _e2e_start(target: str = "", kind: str = "followers", mode: str = "relay") -
 
     def _run() -> None:
         t0 = time.time()
-        out: dict = {"target": target}
+        out: dict = {"target": target, "env_proxy": bool(tik_core.env_proxy())}
         sol = None
         try:
             sol = _make_solver(mode=(mode or "relay"))
@@ -712,7 +712,7 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
             info["browser_probe"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
 
     info["solve_opts"] = {"mode": solve_mode, "spoof": solve_spoof, "use_warp": solve_warp}
-    info["code_ver"] = "nd+warp12+relay+e2e"
+    info["code_ver"] = "nd+warp12+relay+e2e+envpx"
     if api_probe:
         # GET /api/token thẳng từ IP Render: để biết Render có bị Cloudflare WAF chặn không
         try:
@@ -736,7 +736,7 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
             info["api_probe"] = {"error": f"{type(e).__name__}: {e}"[:300]}
     info["bg_solve"] = _bg_live_diag(_bg_solve_snapshot())
     if e2e:
-        info["e2e"] = _e2e_start(target=e2e_target)
+        info["e2e"] = _e2e_start(target=e2e_target, mode=(solve_mode or "relay"))
         return info
     info["e2e"] = _e2e_snapshot()
     if solve_sk and bg:

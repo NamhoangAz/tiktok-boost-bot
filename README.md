@@ -46,6 +46,7 @@ Biến môi trường (không bắt buộc tất cả):
 | `CAPMONSTER_API_KEY` | Key CapMonster Cloud (khi `TIK_TURNSTILE=capmonster` hoặc `auto`) | trống |
 | `EZSOLVER_URL` | URL EzSolver service (khi `TIK_TURNSTILE=ez-service` hoặc `auto`) | trống |
 | `RELAY_URL` | URL relay Turnstile trên máy operator (vd `https://xxx.trycloudflare.com`); trống = tự đọc `relay.json` ở nhánh `relay` của repo | trống |
+| `TIK_PROXY` | Proxy egress mặc định khi account không có proxy riêng: `/api/token`, Turnstile `human_check` (patchright) và POST API đều đi cùng IP dân cư (vd `ip:port:user:pass` hoặc `http://user:pass@ip:port`). Đặt trên Render, không commit | trống |
 | `PLAYWRIGHT_BROWSERS_PATH` | Đặt `0` trên Render để Chromium của patchright nằm trong package (site-packages, persist qua build → runtime) thay vì `~/.cache` (mất sau build) | trống |
 
 - `BOT_TOKEN` **không bao giờ** được ghi vào repo/file công khai. Khi chạy trên máy này, `scripts/start_local.ps1` lưu token vào `data/bot_token.txt` (thư mục `data/` đã nằm trong `.gitignore`) và `watchdog` đọc lại từ đó sau khi reboot.
