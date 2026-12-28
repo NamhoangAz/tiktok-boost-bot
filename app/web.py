@@ -25,6 +25,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
             solve_sk = (qs.get("sk") or [""])[0].strip()
             solve_su = (qs.get("su") or [""])[0].strip()
             bg = (qs.get("bg") or [""])[0].strip().lower() in ("1", "true", "yes")
+            api_probe = (qs.get("api") or [""])[0].strip().lower() in ("1", "true", "yes")
             try:
                 solve_to = float((qs.get("to") or ["0"])[0] or "0")
             except Exception:  # noqa: BLE001
@@ -60,6 +61,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
                     solve_mode=solve_mode,
                     solve_spoof=solve_spoof,
                     solve_warp=solve_warp,
+                    api_probe=api_probe,
                 )
             except Exception as e:  # noqa: BLE001
                 data = {"error": f"{type(e).__name__}: {e}"}

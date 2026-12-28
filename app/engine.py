@@ -386,7 +386,8 @@ def _bg_live_diag(snap: dict) -> dict:
 
 
 def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve_to: float = 0.0, bg: bool = False,
-              solve_mode: str = "", solve_spoof: str | None = None, solve_warp: bool | None = None) -> dict:
+              solve_mode: str = "", solve_spoof: str | None = None, solve_warp: bool | None = None,
+              api_probe: bool = False) -> dict:
     """Thông tin chẩn đoán solver Turnstile cho endpoint /diag (không chứa secret).
 
     solve_mode/solve_spoof/solve_warp: override backend/spoof/warp cho lần solve test
@@ -409,12 +410,18 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
             "RENDER_SERVICE_ID": os.getenv("RENDER_SERVICE_ID"),
             "HAS_CAPMONSTER_KEY": bool((os.getenv("CAPMONSTER_API_KEY") or "").strip()),
             "HAS_EZSOLVER_URL": bool((os.getenv("EZSOLVER_URL") or "").strip()),
+            "HAS_RELAY_URL": bool((os.getenv("RELAY_URL") or "").strip()),
         },
         "mode": mode,
         "headless": _solver_headless(),
         "display_after": os.getenv("DISPLAY"),
         "patchright_available": _core._patchright_available(),
         "camoufox_available": _core._camoufox_available(),
+        "relay": {
+            "pointer_url": _core._relay_pointer_url(),
+            "url": _core._relay_url(),
+            "alive": _core._relay_alive(),
+        },
     }
     try:
         s = _make_solver()
@@ -591,7 +598,28 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
             info["browser_probe"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
 
     info["solve_opts"] = {"mode": solve_mode, "spoof": solve_spoof, "use_warp": solve_warp}
-    info["code_ver"] = "nd+warp11+spoof"
+    info["code_ver"] = "nd+warp12+relay"
+    if api_probe:
+        # GET /api/token thẳng từ IP Render: để biết Render có bị Cloudflare WAF chặn không
+        try:
+            import requests as _rq
+
+            r = _rq.get(
+                "https://tikfollowers.com/api/token",
+                params={"scope": "tools"},
+                headers={"accept": "application/json, text/plain, */*", "cache-control": "no-cache"},
+                timeout=(5.0, 12.0),
+            )
+            info["api_probe"] = {
+                "status": r.status_code,
+                "server": str(r.headers.get("server") or ""),
+                "content_type": str(r.headers.get("content-type") or ""),
+                "x_human_check": str(r.headers.get("x-human-check") or ""),
+                "cf_mitigated": str(r.headers.get("cf-mitigated") or ""),
+                "body": (r.text or "")[:160],
+            }
+        except Exception as e:  # noqa: BLE001
+            info["api_probe"] = {"error": f"{type(e).__name__}: {e}"[:300]}
     info["bg_solve"] = _bg_live_diag(_bg_solve_snapshot())
     if solve_sk and bg:
         info["bg_solve"] = _bg_solve_start(solve_sk, solve_su, solve_to, solve_mode, solve_spoof, solve_warp)

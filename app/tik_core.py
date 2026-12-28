@@ -2654,8 +2654,97 @@ class _PatchrightTurnstile:
                 pass
 
 
+# ── RELAY: giải Turnstile trên máy operator (IP nhà) qua cloudflared tunnel ───
+# Render (IP datacenter) bị Turnstile trả 600010; máy operator giải bằng Chrome
+# thật rồi trả token qua tunnel. Token Turnstile KHÔNG gắn IP. Địa chỉ relay nằm
+# ở relay.json trên nhánh `relay` của repo (raw.githubusercontent, public).
+_RELAY_POINTER_URL = "https://raw.githubusercontent.com/NamhoangAz/tiktok-boost-bot/relay/relay.json"
+_RELAY_POINTER_TTL = 15.0
+_RELAY_HEALTH_TTL = 4.0
+_RELAY_NEG_TTL = 10.0
+_RELAY_LOCK = threading.Lock()
+_RELAY_CACHE: dict = {"url": "", "fetched": 0.0, "err": "", "alive": False, "alive_ts": 0.0}
+
+
+def _relay_pointer_url() -> str:
+    return (os.getenv("TIK_RELAY_POINTER") or _RELAY_POINTER_URL).strip()
+
+
+def _relay_pointer(force: bool = False) -> dict:
+    """Đọc relay.json (cache 15s). Trả {"url","fetched"} hoặc {"err"}."""
+    now = time.time()
+    if not force:
+        with _RELAY_LOCK:
+            if _RELAY_CACHE["fetched"] and now - float(_RELAY_CACHE["fetched"]) < _RELAY_POINTER_TTL:
+                if _RELAY_CACHE["url"]:
+                    return {"url": _RELAY_CACHE["url"], "fetched": _RELAY_CACHE["fetched"], "err": ""}
+                return {"err": _RELAY_CACHE["err"]}
+    u = _relay_pointer_url()
+    sep = "&" if "?" in u else "?"
+    url = ""
+    err = ""
+    try:
+        # ?t=... phá cache CDN của raw.githubusercontent (max-age ~300s)
+        r = requests.get(f"{u}{sep}t={int(now)}", timeout=(3.0, 5.0), headers={"cache-control": "no-cache"})
+        if r.ok:
+            d = r.json()
+            cand = str((d or {}).get("url") or "").strip().rstrip("/")
+            if cand.startswith("https://") or cand.startswith("http://"):
+                url = cand
+            else:
+                err = "relay.json thiếu url"
+        else:
+            err = f"relay.json HTTP {r.status_code}"
+    except Exception as e:  # noqa: BLE001
+        err = f"{type(e).__name__}: {e}"[:200]
+    with _RELAY_LOCK:
+        _RELAY_CACHE.update({"url": url, "fetched": time.time(), "err": err})
+    return {"url": url, "fetched": _RELAY_CACHE["fetched"]} if url else {"err": err}
+
+
+def _relay_url(explicit: str = "") -> str:
+    u = (explicit or os.getenv("RELAY_URL") or "").strip().rstrip("/")
+    if u:
+        return u
+    return str(_relay_pointer().get("url") or "")
+
+
+def _relay_probe_health(url: str, timeout: float = 2.5) -> bool:
+    if not url:
+        return False
+    try:
+        r = requests.get(url + "/health", timeout=(2.0, timeout), headers={"cache-control": "no-cache"})
+        return bool(r.ok and "tik-token-relay" in (r.text or "")[:400])
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _relay_alive(explicit: str = "") -> bool:
+    """Relay có sống không (health cache: sống 4s / chết 10s; chết thì đọc lại pointer ngay)."""
+    if explicit or os.getenv("RELAY_URL"):
+        return _relay_probe_health((explicit or os.getenv("RELAY_URL") or "").strip().rstrip("/"))
+    now = time.time()
+    with _RELAY_LOCK:
+        age = now - float(_RELAY_CACHE.get("alive_ts") or 0.0)
+        alive = bool(_RELAY_CACHE.get("alive"))
+        if age < (_RELAY_HEALTH_TTL if alive else _RELAY_NEG_TTL):
+            return alive
+    url = _relay_url()
+    ok = _relay_probe_health(url)
+    if not ok:
+        # pointer có thể vừa đổi URL sau khi operator bật lại tunnel
+        p = _relay_pointer(force=True)
+        u2 = str(p.get("url") or "")
+        if u2 and u2 != url:
+            ok = _relay_probe_health(u2)
+    with _RELAY_LOCK:
+        _RELAY_CACHE["alive"] = ok
+        _RELAY_CACHE["alive_ts"] = time.time()
+    return ok
+
+
 class TurnstileSolver:
-    """Chọn backend giải Turnstile: CapMonster / EzSolver / Camoufox / patchright (Theyka) / Chrome nodriver."""
+    """Chọn backend giải Turnstile: CapMonster / EzSolver / Camoufox / patchright (Theyka) / Chrome nodriver / relay."""
 
     def __init__(
         self,
@@ -2678,9 +2767,11 @@ class TurnstileSolver:
         self.workers = w if w > 0 else _auto_turnstile_workers()
         self.capmonster_key = (capmonster_key or "").strip()
         self.ezsolver_url = (ezsolver_url or "").strip().rstrip("/")
+        self.relay_url = (os.getenv("RELAY_URL") or "").strip().rstrip("/")
         self._local: _LocalEzTurnstile | None = None
         self._gh: _PatchrightTurnstile | None = None
         self.last_ms = 0.0
+        self.last_diag: dict = {}
         self.requested_mode = (mode or "auto").strip().lower()
         self.backend = self._pick_backend(self.requested_mode)
         # Mỗi lần giải patchright mở 1 Chromium (~250-350MB RAM): xếp hàng theo workers
@@ -2690,6 +2781,8 @@ class TurnstileSolver:
     def _pick_backend(self, mode: str) -> str:
         if mode == "off":
             return "off"
+        if mode in ("relay", "token-relay"):
+            return "relay"
         if mode == "capmonster":
             if not self.capmonster_key:
                 raise RuntimeError("--turnstile capmonster cần CAPMONSTER_API_KEY (hoặc --capmonster-key)")
@@ -2712,6 +2805,10 @@ class TurnstileSolver:
             return "capmonster"
         if self.ezsolver_url and self._ez_service_alive():
             return "ez-service"
+        # Relay trên máy operator (IP nhà) — chỉ ưu tiên khi không chạy trên máy
+        # operator (Windows auto vẫn giải local như cũ); Linux/Render đọc relay.json.
+        if os.name != "nt" and _relay_alive(self.relay_url):
+            return "relay"
         if _camoufox_available():
             return "camoufox"
         # Linux lowmem (Render free 512MB): nodriver khong co tien trinh node driver (~110MB)
@@ -2744,6 +2841,8 @@ class TurnstileSolver:
             return "Camoufox local (nhúng trong tik.py — Firefox anti-detect, browser ấm)"
         if self.backend == "patchright":
             return "Theyka/Turnstile-Solver (patchright + Chrome thật, chèn widget theo origin)"
+        if self.backend == "relay":
+            return f"Relay Turnstile từ máy operator ({self.relay_url or _relay_url() or 'chưa có relay.json'})"
         return {
             "off": "tắt",
             "capmonster": "CapMonster Cloud",
@@ -2782,6 +2881,18 @@ class TurnstileSolver:
                 return self._solve_capmonster(sitekey, siteurl, action, proxy)
             finally:
                 self.last_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        if self.backend == "relay":
+            t0 = time.perf_counter()
+            try:
+                tok = self._solve_relay(sitekey, siteurl, action, float(timeout or self.timeout))
+                self.last_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                return tok
+            except Exception as e:  # noqa: BLE001
+                if self.requested_mode != "auto":
+                    raise
+                # Relay chết giữa chừng (operator tắt máy): rơi về Chrome local như auto cũ
+                self.last_diag = {"relay_err": f"{type(e).__name__}: {e}"[:400]}
+                self.backend = "ez-local"
         if self.backend == "ez-service":
             try:
                 t0 = time.perf_counter()
@@ -2810,6 +2921,13 @@ class TurnstileSolver:
             self.last_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
     def fetch_token(self, siteurl: str, timeout: float | None = None) -> dict | None:
+        if self.enabled and self.backend == "relay":
+            # /api/token?scope=tools lấy bằng Chrome máy operator (IP nhà, cookie thật)
+            t = float(timeout or min(self.timeout, 20.0))
+            try:
+                return self._relay_post("/token", {"siteurl": siteurl, "timeout": t}, t + 25.0)
+            except Exception:  # noqa: BLE001
+                return None
         if not self.enabled or self.backend in ("capmonster", "camoufox", "patchright"):
             return None
         if self.backend == "ez-service" and self.requested_mode != "auto":
@@ -2835,6 +2953,25 @@ class TurnstileSolver:
         referrer: str = "",
         timeout: float | None = None,
     ) -> dict | None:
+        if self.enabled and self.backend == "relay":
+            # POST API same-origin bằng Chrome máy operator (kèm cookie + x-request-token + x-human-check)
+            t = float(timeout or min(self.timeout, 20.0))
+            try:
+                return self._relay_post(
+                    "/api",
+                    {
+                        "siteurl": siteurl,
+                        "path": path,
+                        "payload": payload,
+                        "method": method,
+                        "headers": headers or {},
+                        "referrer": referrer or "",
+                        "timeout": t,
+                    },
+                    t + 25.0,
+                )
+            except Exception:  # noqa: BLE001
+                return None
         if not self.enabled or self.backend in ("capmonster", "camoufox", "patchright"):
             return None
         if self.backend == "ez-service" and self.requested_mode != "auto":
@@ -2887,6 +3024,39 @@ class TurnstileSolver:
         if not r.ok or not isinstance(data, dict) or data.get("error") or not data.get("token"):
             raise RuntimeError(f"EzSolver service lỗi: {(data or {}).get('error') or r.status_code}")
         return str(data["token"])
+
+    # ── Relay (máy operator) ────────────────────────────────────────────────
+    def _relay_base(self) -> str:
+        return (self.relay_url or _relay_url()).strip().rstrip("/")
+
+    def _relay_post(self, path: str, payload: dict, timeout: float) -> dict:
+        base = self._relay_base()
+        if not base:
+            raise RuntimeError("Chưa có relay: relay.json trống hoặc RELAY_URL chưa đặt")
+        try:
+            r = requests.post(base + path, json=payload, timeout=(5.0, float(timeout)))
+        except requests.RequestException as e:
+            raise RuntimeError(f"Relay không phản hồi ({base}{path}): {e}") from e
+        try:
+            data = r.json()
+        except ValueError:
+            data = {}
+        if not r.ok or not isinstance(data, dict) or data.get("error") or (path == "/solve" and data.get("ok") is False):
+            raise RuntimeError(f"Relay lỗi ({path}): {(data or {}).get('error') or r.status_code}")
+        return data
+
+    def _solve_relay(self, sitekey: str, siteurl: str, action: str, timeout: float) -> str:
+        tmo = int(max(10.0, min(180.0, float(timeout or self.timeout))))
+        d = self._relay_post(
+            "/solve",
+            {"sitekey": sitekey, "siteurl": siteurl, "action": action or TURNSTILE_ACTION, "timeout": tmo},
+            tmo + 40.0,
+        )
+        tok = str(d.get("token") or "")
+        if not tok:
+            raise RuntimeError("Relay trả token rỗng")
+        self.last_diag = {"relay": {"base": self._relay_base(), "ms": d.get("ms"), "diag": d.get("diag")}}
+        return tok
 
     def _solve_capmonster(self, sitekey: str, siteurl: str, action: str, proxy: str | None) -> str:
         try:
@@ -6701,9 +6871,9 @@ def main() -> int:
     ap.add_argument("--fresh", action="store_true", help="bỏ qua tik_state.json cũ")
     ap.add_argument(
         "--turnstile",
-        choices=("auto", "patchright", "camoufox", "ez", "ez-service", "capmonster", "off"),
+        choices=("auto", "patchright", "camoufox", "ez", "ez-service", "capmonster", "relay", "off"),
         default=os.getenv("TIK_TURNSTILE", "auto"),
-        help="backend giải Turnstile: auto / patchright / camoufox / ez / ez-service / capmonster / off",
+        help="backend giải Turnstile: auto / patchright / camoufox / ez / ez-service / capmonster / relay / off",
     )
     ap.add_argument(
         "--capmonster-key",
