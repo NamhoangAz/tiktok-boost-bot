@@ -24,6 +24,7 @@ Bot Telegram điều khiển tăng follow / like / view TikTok qua nhiều web p
 12. [Cấu trúc thư mục](#12-cấu-trúc-thư-mục)
 13. [Test](#13-test)
 14. [Xử lý sự cố](#14-xử-lý-sự-cố)
+15. [Relay Turnstile — giải Cloudflare từ máy operator](#15-relay-turnstile--giải-cloudflare-từ-máy-operator)
 
 ---
 
@@ -37,20 +38,21 @@ Biến môi trường (không bắt buộc tất cả):
 | `ADMIN_IDS` | Danh sách Telegram user id admin, cách nhau dấu phẩy | `8249205817,8898990568` |
 | `PORT` | Cổng HTTP `/healthz` | `8080` |
 | `DATA_DIR` | Thư mục dữ liệu runtime | `./data` |
-| `TIK_TURNSTILE` | Cách giải Turnstile: `auto` / `ez` / `capmonster` / `ez-service` / `camoufox` / `patchright` / `off` | `auto` |
+| `TIK_TURNSTILE` | Cách giải Turnstile: `auto` / `ez` / `capmonster` / `ez-service` / `camoufox` / `patchright` / `relay` / `off` | `auto` |
 | `TIK_TURNSTILE_TIMEOUT` | Giây chờ tối đa mỗi token Turnstile | `60` |
 | `TIK_TURNSTILE_HEADLESS` | `1`/`0` = ép headless; trống = tự bật khi không có `DISPLAY` (Render/Linux) | tự động |
 | `TIK_TURNSTILE_SHOW` | `1` = hiện cửa sổ Chrome khi giải (mặc định ẩn) | `0` |
 | `TIK_TURNSTILE_WORKERS` | Số cửa sổ Chrome giải song song, `0` = tự tính | `0` |
 | `CAPMONSTER_API_KEY` | Key CapMonster Cloud (khi `TIK_TURNSTILE=capmonster` hoặc `auto`) | trống |
 | `EZSOLVER_URL` | URL EzSolver service (khi `TIK_TURNSTILE=ez-service` hoặc `auto`) | trống |
+| `RELAY_URL` | URL relay Turnstile trên máy operator (vd `https://xxx.trycloudflare.com`); trống = tự đọc `relay.json` ở nhánh `relay` của repo | trống |
 | `PLAYWRIGHT_BROWSERS_PATH` | Đặt `0` trên Render để Chromium của patchright nằm trong package (site-packages, persist qua build → runtime) thay vì `~/.cache` (mất sau build) | trống |
 
 - `BOT_TOKEN` **không bao giờ** được ghi vào repo/file công khai. Khi chạy trên máy này, `scripts/start_local.ps1` lưu token vào `data/bot_token.txt` (thư mục `data/` đã nằm trong `.gitignore`) và `watchdog` đọc lại từ đó sau khi reboot.
 - Admin mặc định trong `app/config.py`: `DEFAULT_ADMINS = "8249205817,8898990568"` (chủ bot `8249205817`).
 - Không còn token bảng web, URL public, hạn mức ngày hay giới hạn số mục tiêu — đã bỏ hoàn toàn.
 - Bot và engine đặt `trust_env = False` (bỏ qua `HTTP_PROXY`/`HTTPS_PROXY` của máy); `start_local.ps1` và `watchdog.ps1` cũng xoá các biến proxy trước khi chạy bot. Nhờ vậy `getUpdates` đi thẳng tới `api.telegram.org`, không bị proxy tạm làm `ReadTimeout`.
-- Với `TIK_TURNSTILE=auto`, thứ tự ưu tiên: có `CAPMONSTER_API_KEY` → CapMonster; có `EZSOLVER_URL` → EzSolver service; còn lại → `camoufox` → `patchright` (Chromium stealth, tự cài trong build Render) → Chrome local qua `nodriver`. Đặt `TIK_TURNSTILE=off` nếu muốn tắt hẳn solver.
+- Với `TIK_TURNSTILE=auto`, thứ tự ưu tiên: có `CAPMONSTER_API_KEY` → CapMonster; có `EZSOLVER_URL` → EzSolver service; trên Linux/Render, nếu relay trong `relay.json` đang sống → `relay` (xem mục 15); còn lại → `camoufox` → `patchright` (Chromium stealth, tự cài trong build Render) → Chrome local qua `nodriver`. Trên Windows `auto` giải local như cũ (Chrome nhà). Đặt `TIK_TURNSTILE=off` nếu muốn tắt hẳn solver.
 
 ## 2. Chạy nhanh
 
@@ -194,10 +196,11 @@ Một số lệnh cũ không còn dùng (export CSV, sao lưu/khôi phục, nh�
 
 ## 9. HTTP tối giản
 
-Chỉ còn 2 đường dẫn phục vụ healthcheck (Render / watchdog):
+Chỉ còn đường dẫn healthcheck (Render / watchdog) + chẩn đoán solver:
 
 - `GET /healthz` → `200 ok`
 - `GET /` → `200 ok`
+- `GET /diag` → JSON chẩn đoán solver, backend, khối `relay` (url/alive). Tham số: `?api=1` thử `GET /api/token` trực tiếp từ IP Render; `?e2e=1&target=<user>` chạy probe end-to-end qua relay (`token()` → `human_check()` → `POST /api/search`, chỉ đọc, không đặt đơn); `?bg=1&sk=<sitekey>&su=<page>&be=relay` test giải Turnstile ở nền.
 
 Không còn bảng điều khiển web, API trạng thái, sao lưu/khôi phục hay HTML.
 
@@ -266,6 +269,8 @@ scripts/
   watchdog.ps1          # tự restart bot 24/7 (đọc data/bot_token.txt)
   install_autostart.ps1 # cài/gỡ shortcut Startup
   deploy_render.ps1     # tạo service Render qua API (tùy chọn)
+  token_relay.py        # relay Turnstile + proxy /token + /api (Chrome máy operator)
+  relay_up.py           # bật relay + cloudflared tunnel + đẩy relay.json lên nhánh `relay`
 data/                    # dữ liệu runtime (gitignore)
 render.yaml / Dockerfile / requirements.txt
 tests/smoke_test.py      # test offline toàn bộ
@@ -293,3 +298,27 @@ Test offline (không gọi mạng TikTok/Telegram) kiểm tra cấu hình, accou
 | UptimeRobot báo down / không tạo được monitor localhost | UptimeRobot cần URL công khai; dùng URL Render `https://<service>.onrender.com/healthz` hoặc bỏ qua vì watchdog đã tự restart local |
 | Render free bị ngủ | Nâng plan Starter+ và bật disk như mục 11; hoặc UptimeRobot ping `/healthz` mỗi 5 phút (ngủ theo chính sách free vẫn có thể xảy ra) |
 | Muốn thu hồi quyền ai đó | Admin bấm **👥 Người dùng** → chọn **Thu hồi** |
+| Render báo Turnstile lỗi `600010` / `human_check` thất bại | IP datacenter của Render bị Turnstile chặn — bật relay trên máy operator: `python -X utf8 scripts\relay_up.py` rồi xem `/diag` (`relay.alive=true`, `backend=relay`) — xem mục 15 |
+
+## 15. Relay Turnstile — giải Cloudflare từ máy operator
+
+Vì sao: IP datacenter của Render (AWS Singapore) bị Turnstile trả `600010` sau ~6 giây bất kể đã spoof fingerprint Windows; cùng code đó chạy trên IP nhà (Chrome thật) giải trong ~3–7 giây, không cần click. Token Turnstile **không gắn IP**, nên máy operator giải rồi trả token cho Render qua cloudflared quick tunnel — và khi gửi API thì chính Chrome máy operator gửi request same-origin (IP nhà, cookie thật, kèm `x-request-token` + `x-human-check`).
+
+Chạy trên máy operator (Windows, đã có `cloudflared` + Chrome):
+
+```powershell
+# bật relay + tunnel + đẩy URL vào relay.json trên nhánh `relay` (KHÔNG phải main -> không deploy Render)
+python -X utf8 scripts\relay_up.py
+
+python -X utf8 scripts\relay_up.py --status   # health local + public, PID, URL
+python -X utf8 scripts\relay_up.py --stop     # tắt relay + tunnel (đóng Chrome ẩn qua /shutdown)
+```
+
+Cơ chế:
+
+- `scripts/token_relay.py`: HTTP server local `127.0.0.1:8791` bọc `_LocalEzTurnstile` (`spoof=win`, 1 cửa sổ Chrome ẩn): `GET /health`, `POST /solve`, `POST /token` (`/api/token?scope=tools` same-origin), `POST /api` (POST API same-origin kèm cookie + header), `POST /shutdown` (chỉ loopback). Allowlist host: `tikfollowers.com`; sitekey phải khớp `0x4…`.
+- `scripts/relay_up.py`: dừng bản cũ (status + relay bật tay trên cổng), bật relay + `cloudflared tunnel --url http://127.0.0.1:8791`, đọc URL `https://*.trycloudflare.com`, ghi `relay.json` lên nhánh `relay` bằng git plumbing (`hash-object` → `mktree` → `commit-tree` → `push -f origin <commit>:refs/heads/relay`), lưu `%TEMP%\tik_relay\status.json`.
+- Render (`app/tik_core.py`): `TIK_TURNSTILE=auto` trên Linux chọn `relay` khi relay sống — đọc `https://raw.githubusercontent.com/NamhoangAz/tiktok-boost-bot/relay/relay.json?t=<ts>` (cache 15 s), health check cache 4 s (sống) / 10 s (chết, chết thì đọc lại pointer ngay). `solve()` → `POST /solve`; `token()` → `POST /token`; `_browser_post()` → `POST /api`. Relay chết giữa chừng → tự rơi về `ez-local` như cũ.
+- URL tunnel đổi mỗi lần bật lại → `relay_up.py` đẩy pointer mới; Render tự nhận (thấy URL cũ chết thì refetch pointer ngay). DNS của host `*.trycloudflare.com` mới có thể mất 1–2 phút mới resolve công khai — `relay_up.py` vẫn trả `exit 0` khi pointer đã đẩy.
+- Kiểm chứng: `GET /diag` → `relay.alive=true`, `backend=relay`; `GET /diag?e2e=1&target=tiktok` → `result.search.ok=true` + `followers_count` (đọc user, không đặt đơn; server trả `403 human_check` nếu thiếu header → chứng minh Turnstile được chấp nhận thật).
+- Relay tắt → bot Render rơi về `ez-local` (sẽ lại `600010` trên IP Render). Bật lại bằng `relay_up.py`.

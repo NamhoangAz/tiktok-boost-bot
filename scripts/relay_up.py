@@ -87,6 +87,43 @@ def _save_status(d: dict) -> None:
         json.dump(d, f, ensure_ascii=False, indent=1)
 
 
+def _port_open(port: int) -> bool:
+    import socket
+
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.4)
+    try:
+        return s.connect_ex(("127.0.0.1", int(port))) == 0
+    finally:
+        try:
+            s.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _wait_port_free(port: int, timeout: float = 8.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _port_open(port):
+            return True
+        time.sleep(0.3)
+    return not _port_open(port)
+
+
+def _stop_stale_relay(port: int) -> None:
+    """Relay bật tay (không có status.json) đang giữ cổng -> /shutdown êm rồi chờ cổng trống."""
+    if not _port_open(port):
+        return
+    try:
+        code, d = _http_json(f"http://127.0.0.1:{port}/health", timeout=2.0)
+        if code == 200 and d.get("service") == "tik-token-relay":
+            _http_json(f"http://127.0.0.1:{port}/shutdown", {}, timeout=2.0)
+            _log("đã gửi /shutdown tới relay cũ trên cổng")
+            _wait_port_free(port, 6.0)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _stop_previous() -> None:
     st = _load_status()
     port = int(st.get("port") or 8791)
@@ -203,6 +240,10 @@ def main() -> int:
     port = int(args.port)
     if not args.keep_old:
         _stop_previous()
+        _stop_stale_relay(port)
+        if not _wait_port_free(port, 8.0):
+            _log(f"cổng {port} vẫn bị chiếm bởi tiến trình khác — đổi --port hoặc tắt tiến trình đó")
+            return 1
 
     py = sys.executable or "python"
     relay_out = os.path.join(STATE_DIR, "relay.out.log")
@@ -306,7 +347,12 @@ def main() -> int:
     _save_status(st)
     _log(f"STATUS {STATUS_FILE}")
     _log(f"URL {url}")
-    return 0 if (ok or args.no_push) else 2
+    if ok:
+        return 0
+    if st["pointer_pushed"] or args.no_push:
+        _log("URL chưa reachable ngay (DNS trycloudflare mới có thể chậm 1-2 phút) — pointer đã đẩy, Render sẽ tự nhận khi DNS sẵn sàng")
+        return 0
+    return 2
 
 
 if __name__ == "__main__":
