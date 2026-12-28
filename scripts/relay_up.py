@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # language: Python, file: scripts/relay_up.py, runtime: Python 3.10+, target: Windows PC (IP nhà của operator)
-"""Bật relay Turnstile trên máy operator: token_relay.py + cloudflared quick tunnel,
-rồi đẩy URL vào relay.json trên nhánh `relay` của repo (KHÔNG phải main -> Render
-không auto-deploy vì file này). Render đọc raw.githubusercontent.com/.../relay/relay.json.
+"""Bật relay Turnstile trên máy operator: swarm_gateway.py (protocol relay /solve /token /api)
++ cloudflared quick tunnel, rồi đẩy URL vào relay.json trên nhánh `relay` của repo (KHÔNG
+phải main -> Render không auto-deploy vì file này).
+Render đọc raw.githubusercontent.com/.../relay/relay.json.
 
 Lệnh:
   python -X utf8 scripts\\relay_up.py            # bật (tự tắt bản cũ nếu có)
@@ -32,6 +33,11 @@ POINTER_PATH = "relay.json"
 REPO_SLUG = "NamhoangAz/tiktok-boost-bot"
 RAW_POINTER = f"https://raw.githubusercontent.com/{REPO_SLUG}/{POINTER_BRANCH}/{POINTER_PATH}"
 URL_RE = re.compile(r"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com")
+SERVICES = ("tik-swarm-gateway", "tik-token-relay")  # gateway mới + relay cũ (bản đang chạy bật tay)
+
+
+def _is_relay_service(d: dict) -> bool:
+    return str((d or {}).get("service") or "") in SERVICES
 
 
 def _log(msg: str) -> None:
@@ -116,7 +122,7 @@ def _stop_stale_relay(port: int) -> None:
         return
     try:
         code, d = _http_json(f"http://127.0.0.1:{port}/health", timeout=2.0)
-        if code == 200 and d.get("service") == "tik-token-relay":
+        if code == 200 and _is_relay_service(d):
             _http_json(f"http://127.0.0.1:{port}/shutdown", {}, timeout=2.0)
             _log("đã gửi /shutdown tới relay cũ trên cổng")
             _wait_port_free(port, 6.0)
@@ -253,7 +259,7 @@ def main() -> int:
     flags = 0
     if os.name == "nt":
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-    relay_cmd = [py, "-X", "utf8", os.path.join(SCRIPTS, "token_relay.py"), "--port", str(port),
+    relay_cmd = [py, "-X", "utf8", os.path.join(SCRIPTS, "swarm_gateway.py"), "--port", str(port),
                  "--timeout", str(args.timeout), "--workers", str(args.workers)]
     relay = subprocess.Popen(relay_cmd, cwd=REPO, stdout=fo, stderr=fe, stdin=subprocess.DEVNULL,
                              creationflags=flags, close_fds=True)
@@ -267,7 +273,7 @@ def main() -> int:
             return 1
         try:
             code, d = _http_json(f"http://127.0.0.1:{port}/health", timeout=3.0)
-            if code == 200 and d.get("service") == "tik-token-relay":
+            if code == 200 and _is_relay_service(d):
                 up = True
                 break
         except Exception:  # noqa: BLE001
@@ -320,7 +326,7 @@ def main() -> int:
     while time.time() < deadline:
         try:
             code, d = _http_json(url + "/health", timeout=8.0)
-            if code == 200 and d.get("service") == "tik-token-relay":
+            if code == 200 and _is_relay_service(d):
                 ok = True
                 break
         except Exception:  # noqa: BLE001

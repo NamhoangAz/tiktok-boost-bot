@@ -717,7 +717,7 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
             info["browser_probe"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
 
     info["solve_opts"] = {"mode": solve_mode, "spoof": solve_spoof, "use_warp": solve_warp}
-    info["code_ver"] = "nd+warp12+relay+e2e+envpx+swarm"
+    info["code_ver"] = "nd+warp12+relay+e2e+envpx+swarm+gwr"
     if api_probe:
         # GET /api/token thẳng từ IP Render: để biết Render có bị Cloudflare WAF chặn không
         try:

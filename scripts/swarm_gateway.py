@@ -8,7 +8,7 @@ patchright fail trên tikfollowers (window.turnstile undefined sau 40s), phần 
   - POST /v1/fetch            fetch HTTP thường (requests, trust_env=False)
   - POST /v1/turnstile/solve  giải Turnstile bằng Chrome thật (_LocalEzTurnstile, nodriver)
   - GET  /healthz | /health   health JSON (service tik-swarm-gateway)
-  - POST /solve /token /api   protocol relay (token_relay.py) — dùng thay relay nếu muốn
+  - POST /solve /token /api   protocol relay — relay_up.py dùng file này làm relay server
   - POST /shutdown            (loopback) dừng server
 
 Endpoints:

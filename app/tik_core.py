@@ -2724,7 +2724,9 @@ def _relay_probe_health(url: str, timeout: float = 2.5) -> bool:
         return False
     try:
         r = requests.get(url + "/health", timeout=(2.0, timeout), headers={"cache-control": "no-cache"})
-        return bool(r.ok and "tik-token-relay" in (r.text or "")[:400])
+        head = (r.text or "")[:400]
+        # relay cũ (token_relay.py -> tik-token-relay) hoặc swarm gateway (swarm_gateway.py -> tik-swarm-gateway)
+        return bool(r.ok and ("tik-token-relay" in head or "tik-swarm-gateway" in head))
     except Exception:  # noqa: BLE001
         return False
 

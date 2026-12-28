@@ -224,6 +224,11 @@ _h = _r.json() if _r.ok else {}
 check("gateway GET /healthz -> service + engine + chrome",
       _r.status_code == 200 and _h.get("service") == _gw_mod.SERVICE and _h.get("engine") == "nodriver" and _h.get("chrome") is True,
       f"{_r.status_code} {_h}")
+check("_relay_probe_health chấp nhận gateway (tik-swarm-gateway)", tik_core._relay_probe_health(_gw_base) is True)
+check("đã xoá scripts/token_relay.py (gateway là relay server duy nhất)", not (ROOT / "scripts" / "token_relay.py").exists())
+_ru_src = (ROOT / "scripts" / "relay_up.py").read_text(encoding="utf-8")
+check("relay_up.py bật swarm_gateway.py + nhận service tik-swarm-gateway",
+      "swarm_gateway.py" in _ru_src and "tik-swarm-gateway" in _ru_src and "token_relay.py" not in _ru_src)
 _r = _gw_http.post(_gw_base + "/v1/turnstile/solve", json={
     "site_url": "https://tikfollowers.com/free-tiktok-followers",
     "site_key": "0x4AAAAAAG_jpXIdDZYT0yVP", "action": "api", "timeout_s": 30}, timeout=10)
