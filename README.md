@@ -25,6 +25,7 @@ Bot Telegram điều khiển tăng follow / like / view TikTok qua nhiều web p
 13. [Test](#13-test)
 14. [Xử lý sự cố](#14-xử-lý-sự-cố)
 15. [Relay Turnstile — giải Cloudflare từ máy operator](#15-relay-turnstile--giải-cloudflare-từ-máy-operator)
+16. [Swarm gateway — bản tinh giản của cfbot-swarm](#16-swarm-gateway--bản-tinh-giản-của-cfbot-swarm)
 
 ---
 
@@ -38,7 +39,7 @@ Biến môi trường (không bắt buộc tất cả):
 | `ADMIN_IDS` | Danh sách Telegram user id admin, cách nhau dấu phẩy | `8249205817,8898990568` |
 | `PORT` | Cổng HTTP `/healthz` | `8080` |
 | `DATA_DIR` | Thư mục dữ liệu runtime | `./data` |
-| `TIK_TURNSTILE` | Cách giải Turnstile: `auto` / `ez` / `capmonster` / `ez-service` / `camoufox` / `patchright` / `relay` / `off` | `auto` |
+| `TIK_TURNSTILE` | Cách giải Turnstile: `auto` / `ez` / `capmonster` / `ez-service` / `camoufox` / `patchright` / `relay` / `swarm` / `off` | `auto` |
 | `TIK_TURNSTILE_TIMEOUT` | Giây chờ tối đa mỗi token Turnstile | `60` |
 | `TIK_TURNSTILE_HEADLESS` | `1`/`0` = ép headless; trống = tự bật khi không có `DISPLAY` (Render/Linux) | tự động |
 | `TIK_TURNSTILE_SHOW` | `1` = hiện cửa sổ Chrome khi giải (mặc định ẩn) | `0` |
@@ -46,6 +47,7 @@ Biến môi trường (không bắt buộc tất cả):
 | `CAPMONSTER_API_KEY` | Key CapMonster Cloud (khi `TIK_TURNSTILE=capmonster` hoặc `auto`) | trống |
 | `EZSOLVER_URL` | URL EzSolver service (khi `TIK_TURNSTILE=ez-service` hoặc `auto`) | trống |
 | `RELAY_URL` | URL relay Turnstile trên máy operator (vd `https://xxx.trycloudflare.com`); trống = tự đọc `relay.json` ở nhánh `relay` của repo | trống |
+| `TIK_SWARM_URL` | URL Swarm gateway (`scripts/swarm_gateway.py`) trên máy operator (vd `https://xxx.trycloudflare.com`); đặt khi dùng `TIK_TURNSTILE=swarm`, hoặc để `auto` trên Linux/Render tự chọn khi gateway sống | trống |
 | `TIK_PROXY` | Proxy egress mặc định khi account không có proxy riêng: `/api/token`, Turnstile `human_check` (patchright) và POST API đều đi cùng IP dân cư (vd `ip:port:user:pass` hoặc `http://user:pass@ip:port`). Đặt trên Render, không commit | trống |
 | `PLAYWRIGHT_BROWSERS_PATH` | Đặt `0` trên Render để Chromium của patchright nằm trong package (site-packages, persist qua build → runtime) thay vì `~/.cache` (mất sau build) | trống |
 
@@ -53,7 +55,7 @@ Biến môi trường (không bắt buộc tất cả):
 - Admin mặc định trong `app/config.py`: `DEFAULT_ADMINS = "8249205817,8898990568"` (chủ bot `8249205817`).
 - Không còn token bảng web, URL public, hạn mức ngày hay giới hạn số mục tiêu — đã bỏ hoàn toàn.
 - Bot và engine đặt `trust_env = False` (bỏ qua `HTTP_PROXY`/`HTTPS_PROXY` của máy); `start_local.ps1` và `watchdog.ps1` cũng xoá các biến proxy trước khi chạy bot. Nhờ vậy `getUpdates` đi thẳng tới `api.telegram.org`, không bị proxy tạm làm `ReadTimeout`.
-- Với `TIK_TURNSTILE=auto`, thứ tự ưu tiên: có `CAPMONSTER_API_KEY` → CapMonster; có `EZSOLVER_URL` → EzSolver service; trên Linux/Render, nếu relay trong `relay.json` đang sống → `relay` (xem mục 15); còn lại → `camoufox` → `patchright` (Chromium stealth, tự cài trong build Render) → Chrome local qua `nodriver`. Trên Windows `auto` giải local như cũ (Chrome nhà). Đặt `TIK_TURNSTILE=off` nếu muốn tắt hẳn solver.
+- Với `TIK_TURNSTILE=auto`, thứ tự ưu tiên: có `CAPMONSTER_API_KEY` → CapMonster; có `EZSOLVER_URL` → EzSolver service; trên Linux/Render, nếu relay trong `relay.json` đang sống → `relay` (xem mục 15); nếu `TIK_SWARM_URL` đang sống → `swarm` (xem mục 16); còn lại → `camoufox` → `patchright` (Chromium stealth, tự cài trong build Render) → Chrome local qua `nodriver`. Trên Windows `auto` giải local như cũ (Chrome nhà). Đặt `TIK_TURNSTILE=off` nếu muốn tắt hẳn solver.
 
 ## 2. Chạy nhanh
 
@@ -271,6 +273,7 @@ scripts/
   install_autostart.ps1 # cài/gỡ shortcut Startup
   deploy_render.ps1     # tạo service Render qua API (tùy chọn)
   token_relay.py        # relay Turnstile + proxy /token + /api (Chrome máy operator)
+  swarm_gateway.py      # swarm gateway gọn: /v1/fetch + /v1/turnstile/solve (nodriver) + protocol relay
   relay_up.py           # bật relay + cloudflared tunnel + đẩy relay.json lên nhánh `relay`
 data/                    # dữ liệu runtime (gitignore)
 render.yaml / Dockerfile / requirements.txt
@@ -323,3 +326,29 @@ Cơ chế:
 - URL tunnel đổi mỗi lần bật lại → `relay_up.py` đẩy pointer mới; Render tự nhận (thấy URL cũ chết thì refetch pointer ngay). DNS của host `*.trycloudflare.com` mới có thể mất 1–2 phút mới resolve công khai — `relay_up.py` vẫn trả `exit 0` khi pointer đã đẩy.
 - Kiểm chứng: `GET /diag` → `relay.alive=true`, `backend=relay`; `GET /diag?e2e=1&target=tiktok` → `result.search.ok=true` + `followers_count` (đọc user, không đặt đơn; server trả `403 human_check` nếu thiếu header → chứng minh Turnstile được chấp nhận thật).
 - Relay tắt → bot Render rơi về `ez-local` (sẽ lại `600010` trên IP Render). Bật lại bằng `relay_up.py`.
+
+## 16. Swarm gateway — bản tinh giản của cfbot-swarm
+
+`D:\test\cfbot-swarm` gốc kéo Scrapling 0.5 + FastAPI + patchright solver (~1.5k dòng, `.venv` riêng). Khi chạy thật: solver patchright **không giải được** tikfollowers (`window.turnstile` undefined, `/pat/` 401, `brunhild.challenges.cloudflare.com` NXDOMAIN, cả Chromium bundled lẫn Chrome thật, headless/headful); phần còn dùng được chỉ là fetch HTTP (`/v1/fetch`, 200 trong 0.75s). Bản trong bot (`scripts/swarm_gateway.py`) bỏ hết phần chết, **không thêm dependency**:
+
+- Bỏ: Scrapling, FastAPI/uvicorn/pydantic, patchright solver (mint/click), pool/jar/detect/adapter, `.venv` riêng.
+- Giữ: `/v1/fetch` (requests, `trust_env=False`), `/v1/turnstile/solve` dùng chính `_LocalEzTurnstile` của bot (nodriver + Chrome thật, giải sitekey tikfollowers ~6.5s, token ~752 ký tự), `/healthz` + protocol relay `/solve`, `/token`, `/api` để dùng thay `token_relay.py` nếu muốn.
+- Chỉ 1 file, stdlib HTTP server như `web.py`/`token_relay.py`; allowlist host mặc định `tikfollowers.com`.
+
+Chạy trên máy operator (Windows, IP nhà):
+
+```powershell
+python -X utf8 scripts\swarm_gateway.py --port 8191
+# hoặc đưa ra internet bằng cloudflared rồi đặt TIK_SWARM_URL=https://xxx.trycloudflare.com trên Render
+cloudflared tunnel --url http://127.0.0.1:8191
+```
+
+| Endpoint | Body | Trả về |
+|---|---|---|
+| `GET /healthz` | — | `{ok, service: "tik-swarm-gateway", engine: "nodriver", busy, chrome, stats...}` |
+| `POST /v1/turnstile/solve` | `{site_url, site_key, action, timeout_s}` | `{ok, token, elapsed_ms, strategy: "nodriver", error}` |
+| `POST /v1/fetch` | `{url, method?, headers?, timeout_ms?, return_html?}` | `{ok, status, mode_used: "http", challenge, elapsed_ms, url, bytes, html?, error}` |
+| `POST /solve` | `{sitekey, siteurl, action, timeout}` | `{ok, token, ms, diag}` (protocol relay) |
+| `POST /token`, `POST /api` | như `token_relay.py` | JSON same-origin từ Chrome |
+
+Phía bot: `TurnstileSolver` thêm backend `swarm` (env `TIK_SWARM_URL`); `TIK_TURNSTILE=swarm` dùng trực tiếp, `auto` trên Linux/Render chọn `swarm` khi `/healthz` trả `tik-swarm` và relay không sống; lỗi giữa chừng rơi về `ez-local` như relay. `/diag` có `env.HAS_SWARM_URL` và `swarm: {url, alive}`; `code_ver` thêm `+swarm`. Kiểm chứng offline trong `tests/smoke_test.py` (mục 2c).

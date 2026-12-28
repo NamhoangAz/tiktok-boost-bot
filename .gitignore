@@ -1,5 +1,6 @@
 # Dữ liệu chạy thật — TUYỆT ĐỐI không commit (chứa token/cookie/proxy/phiên)
 data/
+tik_token_cache.json
 backup_*.json
 ket_qua_*.csv
 *.tmp

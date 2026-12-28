@@ -2753,8 +2753,24 @@ def _relay_alive(explicit: str = "") -> bool:
     return ok
 
 
+def _swarm_url() -> str:
+    return (os.getenv("TIK_SWARM_URL") or "").strip().rstrip("/")
+
+
+def _swarm_alive(url: str = "", timeout: float = 2.5) -> bool:
+    """Swarm gateway (scripts/swarm_gateway.py) có sống không — health trả service tik-swarm-gateway."""
+    u = (url or _swarm_url()).strip().rstrip("/")
+    if not u:
+        return False
+    try:
+        r = requests.get(u + "/healthz", timeout=(2.0, timeout), headers={"cache-control": "no-cache"})
+        return bool(r.ok and "tik-swarm" in (r.text or "")[:600])
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class TurnstileSolver:
-    """Chọn backend giải Turnstile: CapMonster / EzSolver / Camoufox / patchright (Theyka) / Chrome nodriver / relay."""
+    """Chọn backend giải Turnstile: CapMonster / EzSolver / Camoufox / patchright (Theyka) / Chrome nodriver / relay / swarm."""
 
     def __init__(
         self,
@@ -2781,6 +2797,7 @@ class TurnstileSolver:
         self.capmonster_key = (capmonster_key or "").strip()
         self.ezsolver_url = (ezsolver_url or "").strip().rstrip("/")
         self.relay_url = (os.getenv("RELAY_URL") or "").strip().rstrip("/")
+        self.swarm_url = _swarm_url()
         self._local: _LocalEzTurnstile | None = None
         self._gh: _PatchrightTurnstile | None = None
         self.last_ms = 0.0
@@ -2796,6 +2813,10 @@ class TurnstileSolver:
             return "off"
         if mode in ("relay", "token-relay"):
             return "relay"
+        if mode in ("swarm", "swarm-gateway", "gateway"):
+            if not self.swarm_url:
+                raise RuntimeError("--turnstile swarm cần TIK_SWARM_URL (vd https://xxx.trycloudflare.com)")
+            return "swarm"
         if mode == "capmonster":
             if not self.capmonster_key:
                 raise RuntimeError("--turnstile capmonster cần CAPMONSTER_API_KEY (hoặc --capmonster-key)")
@@ -2822,6 +2843,9 @@ class TurnstileSolver:
         # operator (Windows auto vẫn giải local như cũ); Linux/Render đọc relay.json.
         if os.name != "nt" and _relay_alive(self.relay_url):
             return "relay"
+        # Swarm gateway (scripts/swarm_gateway.py) — cũng chạy trên máy operator (IP nhà).
+        if os.name != "nt" and self.swarm_url and _swarm_alive(self.swarm_url):
+            return "swarm"
         if _camoufox_available():
             return "camoufox"
         # Linux lowmem (Render free 512MB): nodriver khong co tien trinh node driver (~110MB)
@@ -2856,6 +2880,8 @@ class TurnstileSolver:
             return "Theyka/Turnstile-Solver (patchright + Chrome thật, chèn widget theo origin)"
         if self.backend == "relay":
             return f"Relay Turnstile từ máy operator ({self.relay_url or _relay_url() or 'chưa có relay.json'})"
+        if self.backend == "swarm":
+            return f"Swarm gateway (nodriver Chrome, {self.swarm_url or _swarm_url() or 'chưa có TIK_SWARM_URL'})"
         return {
             "off": "tắt",
             "capmonster": "CapMonster Cloud",
@@ -2908,6 +2934,18 @@ class TurnstileSolver:
                 # Relay chết giữa chừng (operator tắt máy): rơi về Chrome local như auto cũ
                 self.last_diag = {"relay_err": f"{type(e).__name__}: {e}"[:400]}
                 self.backend = "ez-local"
+        if self.backend == "swarm":
+            t0 = time.perf_counter()
+            try:
+                tok = self._solve_swarm(sitekey, siteurl, action, float(timeout or self.timeout))
+                self.last_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                return tok
+            except Exception as e:  # noqa: BLE001
+                if self.requested_mode != "auto":
+                    raise
+                # Swarm gateway chết giữa chừng: rơi về Chrome local như relay
+                self.last_diag = {"swarm_err": f"{type(e).__name__}: {e}"[:400]}
+                self.backend = "ez-local"
         if self.backend == "ez-service":
             try:
                 t0 = time.perf_counter()
@@ -2936,11 +2974,12 @@ class TurnstileSolver:
             self.last_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
     def fetch_token(self, siteurl: str, timeout: float | None = None) -> dict | None:
-        if self.enabled and self.backend == "relay":
+        if self.enabled and self.backend in ("relay", "swarm"):
             # /api/token?scope=tools lấy bằng Chrome máy operator (IP nhà, cookie thật)
             t = float(timeout or min(self.timeout, 20.0))
             try:
-                return self._relay_post("/token", {"siteurl": siteurl, "timeout": t}, t + 25.0)
+                base = self.swarm_url if self.backend == "swarm" else ""
+                return self._relay_post("/token", {"siteurl": siteurl, "timeout": t}, t + 25.0, base=base)
             except Exception:  # noqa: BLE001
                 return None
         if not self.enabled or self.backend in ("capmonster", "camoufox", "patchright"):
@@ -2968,10 +3007,11 @@ class TurnstileSolver:
         referrer: str = "",
         timeout: float | None = None,
     ) -> dict | None:
-        if self.enabled and self.backend == "relay":
+        if self.enabled and self.backend in ("relay", "swarm"):
             # POST API same-origin bằng Chrome máy operator (kèm cookie + x-request-token + x-human-check)
             t = float(timeout or min(self.timeout, 20.0))
             try:
+                base = self.swarm_url if self.backend == "swarm" else ""
                 return self._relay_post(
                     "/api",
                     {
@@ -2984,6 +3024,7 @@ class TurnstileSolver:
                         "timeout": t,
                     },
                     t + 25.0,
+                    base=base,
                 )
             except Exception:  # noqa: BLE001
                 return None
@@ -3044,8 +3085,8 @@ class TurnstileSolver:
     def _relay_base(self) -> str:
         return (self.relay_url or _relay_url()).strip().rstrip("/")
 
-    def _relay_post(self, path: str, payload: dict, timeout: float) -> dict:
-        base = self._relay_base()
+    def _relay_post(self, path: str, payload: dict, timeout: float, base: str = "") -> dict:
+        base = (base or self._relay_base()).strip().rstrip("/")
         if not base:
             raise RuntimeError("Chưa có relay: relay.json trống hoặc RELAY_URL chưa đặt")
         try:
@@ -3071,6 +3112,38 @@ class TurnstileSolver:
         if not tok:
             raise RuntimeError("Relay trả token rỗng")
         self.last_diag = {"relay": {"base": self._relay_base(), "ms": d.get("ms"), "diag": d.get("diag")}}
+        return tok
+
+    # ── Swarm gateway (scripts/swarm_gateway.py) ────────────────────────────
+    def _solve_swarm(self, sitekey: str, siteurl: str, action: str, timeout: float) -> str:
+        base = (self.swarm_url or _swarm_url()).strip().rstrip("/")
+        if not base:
+            raise RuntimeError("Chưa cấu hình TIK_SWARM_URL")
+        tmo = int(max(10.0, min(180.0, float(timeout or self.timeout))))
+        try:
+            r = requests.post(
+                base + "/v1/turnstile/solve",
+                json={
+                    "site_url": siteurl,
+                    "site_key": sitekey,
+                    "action": action or TURNSTILE_ACTION,
+                    "timeout_s": tmo,
+                },
+                timeout=(5.0, tmo + 40.0),
+            )
+        except requests.RequestException as e:
+            raise RuntimeError(f"Swarm gateway không phản hồi ({base}): {e}") from e
+        try:
+            d = r.json()
+        except ValueError:
+            d = {}
+        if not r.ok or not isinstance(d, dict) or not d.get("ok") or not d.get("token"):
+            err = (d or {}).get("error") if isinstance(d, dict) else ""
+            raise RuntimeError(f"Swarm lỗi: {err or (str(d)[:200] if d else r.status_code)}")
+        tok = str(d.get("token") or "")
+        if not tok:
+            raise RuntimeError("Swarm trả token rỗng")
+        self.last_diag = {"swarm": {"base": base, "ms": d.get("elapsed_ms"), "strategy": d.get("strategy")}}
         return tok
 
     def _solve_capmonster(self, sitekey: str, siteurl: str, action: str, proxy: str | None) -> str:

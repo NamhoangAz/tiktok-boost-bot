@@ -525,6 +525,7 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
             "HAS_CAPMONSTER_KEY": bool((os.getenv("CAPMONSTER_API_KEY") or "").strip()),
             "HAS_EZSOLVER_URL": bool((os.getenv("EZSOLVER_URL") or "").strip()),
             "HAS_RELAY_URL": bool((os.getenv("RELAY_URL") or "").strip()),
+            "HAS_SWARM_URL": bool((os.getenv("TIK_SWARM_URL") or "").strip()),
         },
         "mode": mode,
         "headless": _solver_headless(),
@@ -535,6 +536,10 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
             "pointer_url": _core._relay_pointer_url(),
             "url": _core._relay_url(),
             "alive": _core._relay_alive(),
+        },
+        "swarm": {
+            "url": _core._swarm_url(),
+            "alive": _core._swarm_alive() if _core._swarm_url() else False,
         },
     }
     try:
@@ -712,7 +717,7 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
             info["browser_probe"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
 
     info["solve_opts"] = {"mode": solve_mode, "spoof": solve_spoof, "use_warp": solve_warp}
-    info["code_ver"] = "nd+warp12+relay+e2e+envpx"
+    info["code_ver"] = "nd+warp12+relay+e2e+envpx+swarm"
     if api_probe:
         # GET /api/token thẳng từ IP Render: để biết Render có bị Cloudflare WAF chặn không
         try:

@@ -150,6 +150,153 @@ else:
 check("dọn TIK_PROXY sau test", "TIK_PROXY" not in os.environ)
 
 # =====================================================================
+section("2c. swarm gateway — bản tinh giản của cfbot-swarm (fetch HTTP + Turnstile nodriver)")
+import importlib.util as _ilu  # noqa: E402
+from http.server import BaseHTTPRequestHandler as _BHR, ThreadingHTTPServer as _THS  # noqa: E402
+import requests  # noqa: E402
+
+_old_sw = os.environ.pop("TIK_SWARM_URL", None)
+check("_swarm_url trống -> ''", tik_core._swarm_url() == "", tik_core._swarm_url())
+check("_swarm_alive không URL -> False", tik_core._swarm_alive() is False)
+check("mode=swarm thiếu TIK_SWARM_URL -> RuntimeError",
+      raises(lambda: tik_core.TurnstileSolver(mode="swarm"), RuntimeError))
+
+_gw_path = ROOT / "scripts" / "swarm_gateway.py"
+check("tồn tại scripts/swarm_gateway.py", _gw_path.exists())
+_gw_spec = _ilu.spec_from_file_location("swarm_gateway_test", _gw_path)
+_gw_mod = _ilu.module_from_spec(_gw_spec)
+_gw_spec.loader.exec_module(_gw_mod)
+_gw_src = _gw_path.read_text(encoding="utf-8")
+_gw_imports = "\n".join(ln.strip().lower() for ln in _gw_src.splitlines() if ln.strip().startswith(("import ", "from ")))
+check("gateway: SERVICE tik-swarm-gateway + engine nodriver, không import scrapling/fastapi/patchright",
+      _gw_mod.SERVICE == "tik-swarm-gateway" and _gw_mod.ENGINE == "nodriver"
+      and all(x not in _gw_imports for x in ("scrapling", "fastapi", "patchright", "uvicorn")))
+
+
+class _FakeLocal:
+    """Đứng thay _LocalEzTurnstile — test offline, không dựng Chrome."""
+
+    def __init__(self):
+        self.last_diag = {}
+        self.closed = False
+
+    def solve(self, sitekey, siteurl, action, timeout=None):
+        self.last_diag = {"fp": "fake"}
+        return "tok-fake-123"
+
+    def fetch_api_token(self, siteurl, timeout=20.0):
+        return {"status": 200, "body": '{"token":"t1"}', "x_human_check": "x"}
+
+    def fetch_api(self, siteurl, path, payload=None, method="POST", headers=None, referrer="", timeout=20.0):
+        return {"status": 200, "body": "{}"}
+
+    def close(self):
+        self.closed = True
+
+
+_gw = _gw_mod.Gateway(("tikfollowers.com",), timeout=30, local=_FakeLocal())
+_gw_srv = _gw_mod.GatewayServer(("127.0.0.1", 0), _gw_mod.make_handler(_gw))
+_gw_base = f"http://127.0.0.1:{_gw_srv.server_address[1]}"
+threading.Thread(target=_gw_srv.serve_forever, daemon=True).start()
+
+
+class _PlainHandler(_BHR):
+    def log_message(self, *a):
+        return
+
+    def do_GET(self):  # noqa: N802
+        body = b"<html><body>plain-ok</body></html>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+_plain_srv = _THS(("127.0.0.1", 0), _PlainHandler)
+_plain_base = f"http://127.0.0.1:{_plain_srv.server_address[1]}"
+threading.Thread(target=_plain_srv.serve_forever, daemon=True).start()
+
+_gw_http = requests.Session()
+_gw_http.trust_env = False
+_r = _gw_http.get(_gw_base + "/healthz", timeout=5)
+_h = _r.json() if _r.ok else {}
+check("gateway GET /healthz -> service + engine + chrome",
+      _r.status_code == 200 and _h.get("service") == _gw_mod.SERVICE and _h.get("engine") == "nodriver" and _h.get("chrome") is True,
+      f"{_r.status_code} {_h}")
+_r = _gw_http.post(_gw_base + "/v1/turnstile/solve", json={
+    "site_url": "https://tikfollowers.com/free-tiktok-followers",
+    "site_key": "0x4AAAAAAG_jpXIdDZYT0yVP", "action": "api", "timeout_s": 30}, timeout=10)
+_d = _r.json() if _r.ok else {}
+check("POST /v1/turnstile/solve -> ok/token/strategy nodriver",
+      _r.status_code == 200 and _d.get("ok") is True and _d.get("token") == "tok-fake-123"
+      and _d.get("strategy") == "nodriver", f"{_r.status_code} {_d}")
+_r = _gw_http.post(_gw_base + "/v1/turnstile/solve", json={
+    "site_url": "https://tikfollowers.com/", "site_key": "bad-key"}, timeout=10)
+check("solve sitekey sai -> 400", _r.status_code == 400, str(_r.status_code))
+_r = _gw_http.post(_gw_base + "/v1/turnstile/solve", json={
+    "site_url": "https://example.com/", "site_key": "0x4AAAAAAG_jpXIdDZYT0yVP"}, timeout=10)
+check("solve host ngoài allowlist -> 400", _r.status_code == 400, str(_r.status_code))
+_r = _gw_http.post(_gw_base + "/solve", json={
+    "sitekey": "0x4AAAAAAG_jpXIdDZYT0yVP", "siteurl": "https://tikfollowers.com/free-tiktok-followers",
+    "action": "api", "timeout": 30}, timeout=10)
+_d = _r.json() if _r.ok else {}
+check("protocol relay: POST /solve -> token + ms", _r.status_code == 200 and _d.get("ok") is True and _d.get("token") == "tok-fake-123",
+      f"{_r.status_code} {_d}")
+_r = _gw_http.post(_gw_base + "/token", json={"siteurl": "https://tikfollowers.com/free-tiktok-followers", "timeout": 10}, timeout=10)
+check("protocol relay: POST /token -> fetch_api_token", _r.status_code == 200 and _r.json().get("status") == 200, _r.text[:120])
+_r = _gw_http.post(_gw_base + "/api", json={"siteurl": "https://tikfollowers.com/free-tiktok-followers",
+                                            "path": "/api/search", "payload": {}, "method": "POST"}, timeout=10)
+check("protocol relay: POST /api -> fetch_api", _r.status_code == 200 and _r.json().get("status") == 200, _r.text[:120])
+_r = _gw_http.post(_gw_base + "/api", json={"siteurl": "https://tikfollowers.com/", "path": "/etc/passwd"}, timeout=10)
+check("relay /api chặn path ngoài /api/ -> 400", _r.status_code == 400, str(_r.status_code))
+_r = _gw_http.post(_gw_base + "/v1/fetch", json={"url": _plain_base + "/", "return_html": True, "timeout_ms": 5000}, timeout=10)
+_d = _r.json() if _r.ok else {}
+check("POST /v1/fetch -> ok/status 200/mode_used http/không challenge",
+      _r.status_code == 200 and _d.get("ok") is True and _d.get("status") == 200
+      and _d.get("mode_used") == "http" and _d.get("challenge") is False and "plain-ok" in (_d.get("html") or ""),
+      f"{_r.status_code} {str(_d)[:200]}")
+_r = _gw_http.post(_gw_base + "/v1/fetch", json={"url": "ftp://x"}, timeout=10)
+check("fetch url sai -> 400", _r.status_code == 400, str(_r.status_code))
+
+# Bot dùng gateway như backend swarm
+os.environ["TIK_SWARM_URL"] = _gw_base
+check("_swarm_url đọc env TIK_SWARM_URL", tik_core._swarm_url() == _gw_base, tik_core._swarm_url())
+check("_swarm_alive thấy gateway", tik_core._swarm_alive(_gw_base) is True)
+_sol_sw = tik_core.TurnstileSolver(mode="swarm")
+check("mode=swarm -> backend swarm", _sol_sw.backend == "swarm" and _sol_sw.swarm_url == _gw_base, str((_sol_sw.backend, _sol_sw.swarm_url)))
+check("describe swarm nêu Swarm gateway + nodriver", "Swarm gateway" in _sol_sw.describe() and "nodriver" in _sol_sw.describe(), _sol_sw.describe())
+_tok = _sol_sw.solve("0x4AAAAAAG_jpXIdDZYT0yVP", "https://tikfollowers.com/free-tiktok-followers", "api", timeout=30)
+check("TurnstileSolver.solve qua swarm -> token", _tok == "tok-fake-123", str(_tok))
+check("last_diag ghi base swarm", ((_sol_sw.last_diag or {}).get("swarm") or {}).get("base") == _gw_base, str(_sol_sw.last_diag))
+_ft = _sol_sw.fetch_token("https://tikfollowers.com/free-tiktok-followers", timeout=10)
+check("fetch_token swarm -> /token gateway", isinstance(_ft, dict) and _ft.get("status") == 200, str(_ft))
+_fa = _sol_sw.fetch_api("https://tikfollowers.com/free-tiktok-followers", "/api/search", {"a": 1}, timeout=10)
+check("fetch_api swarm -> /api gateway", isinstance(_fa, dict) and _fa.get("status") == 200, str(_fa))
+_sol_sw.close()
+
+_sock2 = socket.socket()
+_sock2.bind(("127.0.0.1", 0))
+_dead_port = _sock2.getsockname()[1]
+_sock2.close()
+os.environ["TIK_SWARM_URL"] = f"http://127.0.0.1:{_dead_port}"
+_sol_dead = tik_core.TurnstileSolver(mode="swarm")
+check("mode=swarm gateway chết -> RuntimeError (không fallback khi chỉ định rõ)",
+      raises(lambda: _sol_dead.solve("0x4AAAAAAG_jpXIdDZYT0yVP", "https://tikfollowers.com/", "api", timeout=10), RuntimeError))
+_sol_dead.close()
+if _old_sw is None:
+    os.environ.pop("TIK_SWARM_URL", None)
+else:
+    os.environ["TIK_SWARM_URL"] = _old_sw
+check("dọn TIK_SWARM_URL sau test", "TIK_SWARM_URL" not in os.environ)
+_gw_srv.shutdown()
+_gw_srv.server_close()
+_plain_srv.shutdown()
+_plain_srv.server_close()
+_gw.close()
+_gw_http.close()
+
+# =====================================================================
 section("3. rules — quy tắc, không còn hạn mức ngày")
 r = Rules()
 check("mặc định workers/concurrency/pace", (r.workers, r.concurrency, r.pace) == (8, 2, 1.5), str((r.workers, r.concurrency, r.pace)))
