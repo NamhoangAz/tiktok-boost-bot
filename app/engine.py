@@ -385,9 +385,123 @@ def _bg_live_diag(snap: dict) -> dict:
     return snap
 
 
+_E2E: dict = {"state": "idle", "result": None}
+_E2E_LOCK = threading.Lock()
+
+
+def _e2e_snapshot() -> dict:
+    with _E2E_LOCK:
+        d = dict(_E2E)
+    d.pop("thread", None)
+    t0 = d.get("started_at")
+    if t0:
+        end = d.get("ended_at") or time.time()
+        d["elapsed_s"] = round(end - t0, 1)
+    return d
+
+
+def _e2e_start(target: str = "", kind: str = "followers", mode: str = "relay") -> dict:
+    """E2E probe: Endpoint thật (relay) -> token() -> human_check() -> POST /api/search.
+
+    /api/search (getUserDetails) là endpoint đọc — tra thông tin user, KHÔNG đặt đơn.
+    Nó đi đúng đường của một đơn thật: x-request-token + x-human-check do Chrome máy
+    operator gửi qua relay, nên 200 ở đây = Turnstile được server chấp nhận từ Render.
+    """
+    target = (target or "").strip().lstrip("@") or "tiktok"
+    with _E2E_LOCK:
+        if _E2E.get("state") == "running":
+            return _e2e_snapshot()
+        _E2E.clear()
+        _E2E.update({"state": "running", "started_at": time.time(), "step": "init", "target": target, "result": None})
+
+    def _run() -> None:
+        t0 = time.time()
+        out: dict = {"target": target}
+        sol = None
+        try:
+            sol = _make_solver(mode=(mode or "relay"))
+            out["solver"] = {"backend": sol.backend, "enabled": bool(sol.enabled), "describe": sol.describe()}
+            ep = tik_core.Endpoint(
+                base="https://tikfollowers.com",
+                default_referer="/free-tiktok-followers",
+                hc_solver=sol,
+                timeout=25,
+            )
+            # Bỏ token cache để token() đi qua relay /token (Chrome máy operator) chứ không lấy bản cũ trên đĩa Render.
+            ep._tok = None
+            ep._deadline = 0.0
+            ep._tok_cool_until = 0.0
+            with _E2E_LOCK:
+                _E2E["step"] = "token"
+            t1 = time.time()
+            tok = ep.token()
+            out["token"] = {
+                "ok": bool(tok),
+                "len": len(tok or ""),
+                "ms": int((time.time() - t1) * 1000),
+                "sitekey": ep.hc_sitekey,
+                "via": "relay" if sol.backend == "relay" else sol.backend,
+            }
+            with _E2E_LOCK:
+                _E2E["step"] = "search"
+            t2 = time.time()
+            try:
+                resp = ep.post(
+                    "/api/search",
+                    {"input": target, "type": "getUserDetails", "tool": kind},
+                    referer="/free-tiktok-followers",
+                    retries=0,
+                    timeout=25.0,
+                )
+                rs: dict = {"ok": True, "ms": int((time.time() - t2) * 1000)}
+                if isinstance(resp, dict):
+                    rs["keys"] = sorted(str(k) for k in resp.keys())[:16]
+                    for k in ("username", "nickname", "followers_count", "follower_count", "followerCount", "a74nk"):
+                        if k in resp:
+                            v = resp.get(k)
+                            rs[k] = str(v)[:24] if isinstance(v, str) else v
+                out["search"] = rs
+            except tik_core.ApiError as e:
+                out["search"] = {
+                    "ok": False,
+                    "api_error": True,
+                    "status": e.status,
+                    "code": e.code,
+                    "message": str(e.message)[:240],
+                    "human_check": bool(e.human_check),
+                    "token_bad": bool(e.token_bad),
+                    "ms": int((time.time() - t2) * 1000),
+                }
+            out["ok"] = bool((out.get("search") or {}).get("ok"))
+        except Exception as e:  # noqa: BLE001
+            out["ok"] = False
+            out["error"] = f"{type(e).__name__}: {e}"[:800]
+        finally:
+            if sol is not None:
+                try:
+                    sol.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            with _E2E_LOCK:
+                _E2E.update(
+                    {
+                        "state": "done" if out.get("ok") else "failed",
+                        "ended_at": time.time(),
+                        "step": "done",
+                        "result": out,
+                        "diag": _solver_diag(sol),
+                    }
+                )
+
+    th = threading.Thread(target=_run, name="e2e-probe", daemon=True)
+    _E2E["thread"] = th
+    th.start()
+    return _e2e_snapshot()
+
+
 def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve_to: float = 0.0, bg: bool = False,
               solve_mode: str = "", solve_spoof: str | None = None, solve_warp: bool | None = None,
-              api_probe: bool = False) -> dict:
+              api_probe: bool = False, e2e: bool = False, e2e_target: str = "") -> dict:
     """Thông tin chẩn đoán solver Turnstile cho endpoint /diag (không chứa secret).
 
     solve_mode/solve_spoof/solve_warp: override backend/spoof/warp cho lần solve test
@@ -598,7 +712,7 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
             info["browser_probe"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
 
     info["solve_opts"] = {"mode": solve_mode, "spoof": solve_spoof, "use_warp": solve_warp}
-    info["code_ver"] = "nd+warp12+relay"
+    info["code_ver"] = "nd+warp12+relay+e2e"
     if api_probe:
         # GET /api/token thẳng từ IP Render: để biết Render có bị Cloudflare WAF chặn không
         try:
@@ -621,6 +735,10 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
         except Exception as e:  # noqa: BLE001
             info["api_probe"] = {"error": f"{type(e).__name__}: {e}"[:300]}
     info["bg_solve"] = _bg_live_diag(_bg_solve_snapshot())
+    if e2e:
+        info["e2e"] = _e2e_start(target=e2e_target)
+        return info
+    info["e2e"] = _e2e_snapshot()
     if solve_sk and bg:
         info["bg_solve"] = _bg_solve_start(solve_sk, solve_su, solve_to, solve_mode, solve_spoof, solve_warp)
         return info
