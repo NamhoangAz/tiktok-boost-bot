@@ -276,6 +276,7 @@ scripts/
   relay_up.py           # bật swarm_gateway + cloudflared tunnel + đẩy relay.json lên nhánh `relay`
 data/                    # dữ liệu runtime (gitignore)
 render.yaml / Dockerfile / requirements.txt
+legacy/                  # CLI một file bản cũ (tik.py, tik_full.py) — không dùng khi chạy bot
 tests/smoke_test.py      # test offline toàn bộ
 ```
 
