@@ -29,10 +29,38 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 solve_to = float((qs.get("to") or ["0"])[0] or "0")
             except Exception:  # noqa: BLE001
                 solve_to = 0.0
+            # Override cho lan solve test: be=patchright|ez|auto, spoof=win|gl|off, nowarp=1 / warp=0|1
+            solve_mode = (qs.get("be") or [""])[0].strip().lower()
+            spoof_raw = (qs.get("spoof") or [""])[0].strip().lower()
+            solve_spoof = None
+            if spoof_raw in ("1", "true", "yes", "on", "win", "full"):
+                solve_spoof = "win"
+            elif spoof_raw in ("gl", "glonly"):
+                solve_spoof = "gl"
+            elif spoof_raw in ("0", "false", "no", "off", "none"):
+                solve_spoof = "off"
+            solve_warp = None
+            if "nowarp" in qs:
+                solve_warp = False
+            else:
+                warp_raw = (qs.get("warp") or [""])[0].strip().lower()
+                if warp_raw in ("0", "false", "no", "off"):
+                    solve_warp = False
+                elif warp_raw in ("1", "true", "yes", "on"):
+                    solve_warp = True
             try:
                 from .engine import diag_info
 
-                data = diag_info(probe=probe, solve_sk=solve_sk, solve_su=solve_su, solve_to=solve_to, bg=bg)
+                data = diag_info(
+                    probe=probe,
+                    solve_sk=solve_sk,
+                    solve_su=solve_su,
+                    solve_to=solve_to,
+                    bg=bg,
+                    solve_mode=solve_mode,
+                    solve_spoof=solve_spoof,
+                    solve_warp=solve_warp,
+                )
             except Exception as e:  # noqa: BLE001
                 data = {"error": f"{type(e).__name__}: {e}"}
             body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")

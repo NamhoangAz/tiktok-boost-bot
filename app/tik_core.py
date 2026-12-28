@@ -1118,6 +1118,89 @@ def _auto_turnstile_workers() -> int:
     return 1
 
 
+# ── Fingerprint spoof cho Chrome chay tren Render (Linux, SwiftShader, 512MB) ──
+# WebGL SwiftShader + deviceMemory 2 + hardwareConcurrency 8 la bo ba tin hieu bot
+# khien Turnstile tra 600010. Gia lap may Windows that (giong fingerprint may local
+# giai duoc Turnstile) qua CDP: UA/platform + WebGL vendor/renderer + mem/core.
+_SPOOF_GL_VENDOR = "Google Inc. (Intel)"
+_SPOOF_GL_RENDERER = (
+    "ANGLE (Intel, Intel(R) UHD Graphics 630 (0x00003E91) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+)
+_SPOOF_UA_WIN_FALLBACK = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
+)
+_SPOOF_JS = """
+(() => {
+  try {
+    window.__tikSpoof = 1;
+    const G = '__VENDOR__';
+    const R = '__RENDERER__';
+    const glPatch = (proto) => {
+      if (!proto || !proto.getParameter) return;
+      const orig = proto.getParameter;
+      proto.getParameter = function (p) {
+        if (p === 37445 || p === 7936) return G;
+        if (p === 37446 || p === 7937) return R;
+        return orig.apply(this, arguments);
+      };
+    };
+    if (typeof WebGLRenderingContext !== 'undefined') glPatch(WebGLRenderingContext.prototype);
+    if (typeof WebGL2RenderingContext !== 'undefined') glPatch(WebGL2RenderingContext.prototype);
+    const def = (obj, prop, val) => {
+      try { Object.defineProperty(obj, prop, { get: () => val, configurable: true }); } catch (e) {}
+    };
+    def(Navigator.prototype, 'deviceMemory', 8);
+    def(Navigator.prototype, 'hardwareConcurrency', 4);
+    const UA = '__UA__';
+    if (UA) {
+      def(Navigator.prototype, 'platform', 'Win32');
+      def(Navigator.prototype, 'userAgent', UA);
+      try { def(Navigator.prototype, 'appVersion', UA.replace(/^Mozilla\\//, '')); } catch (e) {}
+    }
+  } catch (e) {}
+})()
+"""
+
+
+def _spoof_mode(v) -> str:
+    """Chuan hoa che do spoof: 'win' (UA+platform+GL+mem), 'gl' (chi GL+mem), 'off'."""
+    raw = str(v if v is not None else "win").strip().lower()
+    if raw in ("", "0", "off", "false", "no", "none"):
+        return "off"
+    if raw in ("gl", "glonly", "lite"):
+        return "gl"
+    return "win"
+
+
+def _spoof_win_ua(linux_ua: str) -> str:
+    """Doi UA Linux/X11 cua Chrome thanh Windows cung version (lay tu UA that, khong doan)."""
+    ua = (linux_ua or "").strip()
+    if ua.startswith("Mozilla/") and ") " in ua:
+        tail = ua.split(") ", 1)[1]
+        if "Chrome/" in tail:
+            return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " + tail
+    return _SPOOF_UA_WIN_FALLBACK
+
+
+def _spoof_js(mode: str, win_ua: str = "") -> str:
+    return (
+        _SPOOF_JS.replace("__VENDOR__", _SPOOF_GL_VENDOR)
+        .replace("__RENDERER__", _SPOOF_GL_RENDERER)
+        .replace("__UA__", win_ua if mode == "win" else "")
+    )
+
+
+def _chrome_ver(ua: str) -> str:
+    """Version Chrome trong UA (vd '156.0.0.0') de UA-CH khop UA; rong neu khong thay."""
+    s = str(ua or "")
+    i = s.find("Chrome/")
+    if i < 0:
+        return ""
+    v = s[i + 7:].split(" ", 1)[0].strip()
+    return v if v and v[0].isdigit() else ""
+
+
 class _SolverLane:
     __slots__ = ("page", "origin")
 
@@ -1161,11 +1244,15 @@ class _LocalEzTurnstile:
     ]
     SOLVE_PATH = "/robots.txt"
 
-    def __init__(self, timeout: float = 60.0, headless: bool = False, hidden: bool = True, workers: int = 3):
+    def __init__(self, timeout: float = 60.0, headless: bool = False, hidden: bool = True, workers: int = 3,
+                 spoof: str = "win", use_warp: bool = True):
         self.timeout = float(timeout)
         self.headless = bool(headless)
         self.hidden = bool(hidden) and not self.headless
         self.workers = max(1, int(workers or 1))
+        self.spoof = _spoof_mode(spoof)
+        self.use_warp = bool(use_warp)
+        self._spoof_info: dict = {}
         self._lock = threading.Lock()
         self._loop = None
         self._browser = None
@@ -1454,16 +1541,17 @@ class _LocalEzTurnstile:
                 args = [a for a in args if not a.startswith("--js-flags=")] + lm + [
                     "--js-flags=--max-old-space-size=128 --max-semi-space-size=8",
                 ]
-                # Egress qua Cloudflare WARP (wireproxy SOCKS5) de Turnstile khong thay
+                # Egress qua Cloudflare WARP (usque/wireproxy) de Turnstile khong thay
                 # AWS datacenter IP (600010). WARP tat/loi -> Chrome chay truc tiep.
-                try:
-                    from . import warp as _warp
+                if self.use_warp:
+                    try:
+                        from . import warp as _warp
 
-                    _px = await asyncio.to_thread(_warp.ensure_warp)
-                    if _px:
-                        args.append("--proxy-server=" + _px)
-                except Exception:  # noqa: BLE001
-                    pass
+                        _px = await asyncio.to_thread(_warp.ensure_warp)
+                        if _px:
+                            args.append("--proxy-server=" + _px)
+                    except Exception:  # noqa: BLE001
+                        pass
             if self.hidden:
                 args.extend(self.HIDDEN_ARGS)
             if self.hidden:
@@ -1510,6 +1598,8 @@ class _LocalEzTurnstile:
         else:
             page = await self._browser.get("about:blank", new_window=True)
         lane = _SolverLane(page)
+        if self.spoof != "off":
+            await self._apply_spoof(page)
         self._lanes.append(lane)
         if self.hidden:
             await self._hide_browser_windows(expect=len(self._lanes))
@@ -1560,6 +1650,90 @@ class _LocalEzTurnstile:
     @staticmethod
     async def _ev(page, expr: str):
         return await page.evaluate(expr, await_promise=True, return_by_value=True)
+
+    async def _apply_spoof(self, page) -> None:
+        """Chen script gia lap fingerprint truoc moi navigation cua lane (CDP)."""
+        from nodriver import cdp as _cdp
+
+        mode = self.spoof
+        info: dict = {"mode": mode, "script": False, "ua": False, "err": []}
+        self._spoof_info = info
+        win_ua = ""
+        if mode == "win":
+            try:
+                linux_ua = str(await self._ev(page, "navigator.userAgent") or "")
+                info["linux_ua"] = linux_ua[:120]
+            except Exception as e:  # noqa: BLE001
+                linux_ua = ""
+                info["err"].append("eval_ua: " + str(e)[:80])
+            win_ua = _spoof_win_ua(linux_ua)
+            info["win_ua"] = win_ua[:120]
+            # Render container chay TZ=UTC trong khi egress WARP o SG -> lech mui gio
+            # la tin hieu bot. Chi sua khi dang la UTC/mac dinh, may local giu nguyen.
+            try:
+                cur_tz = str(
+                    await self._ev(page, "String(Intl.DateTimeFormat().resolvedOptions().timeZone || '')")
+                    or ""
+                )
+                info["tz"] = cur_tz
+                if cur_tz in ("", "UTC", "Etc/UTC", "Etc/GMT", "GMT", "Universal"):
+                    await page.send(_cdp.emulation.set_timezone_override(timezone_id="Asia/Singapore"))
+                    info["tz_override"] = "Asia/Singapore"
+            except Exception as e:  # noqa: BLE001
+                info["err"].append("tz: " + str(e)[:80])
+        try:
+            # Page.enable BAT BUOC truoc add_script... (khong enable thi Chrome tra id
+            # nhung script khong bao gio duoc chen vao document moi — da kiem chung).
+            await page.send(_cdp.page.enable())
+            await page.send(_cdp.page.add_script_to_evaluate_on_new_document(source=_spoof_js(mode, win_ua)))
+            info["script"] = True
+        except Exception as e:  # noqa: BLE001
+            info["err"].append("script: " + str(e)[:100])
+        if mode != "win" or not win_ua:
+            return
+        full = _chrome_ver(win_ua) or "156.0.0.0"
+        major = full.split(".")[0]
+        try:
+            meta = _cdp.emulation.UserAgentMetadata(
+                platform="Windows",
+                platform_version="10.0.0",
+                architecture="x86",
+                model="",
+                mobile=False,
+                brands=[
+                    _cdp.emulation.UserAgentBrandVersion(brand="Chromium", version=major),
+                    _cdp.emulation.UserAgentBrandVersion(brand="Google Chrome", version=major),
+                    _cdp.emulation.UserAgentBrandVersion(brand="Not_A Brand", version="24"),
+                ],
+                full_version_list=[
+                    _cdp.emulation.UserAgentBrandVersion(brand="Chromium", version=full),
+                    _cdp.emulation.UserAgentBrandVersion(brand="Google Chrome", version=full),
+                    _cdp.emulation.UserAgentBrandVersion(brand="Not_A Brand", version="24.0.0.0"),
+                ],
+                full_version=full,
+                bitness="64",
+                wow64=False,
+            )
+            await page.send(
+                _cdp.emulation.set_user_agent_override(
+                    user_agent=win_ua,
+                    accept_language="en-US,en",
+                    platform="Win32",
+                    user_agent_metadata=meta,
+                )
+            )
+            info["ua"] = True
+        except Exception as e:  # noqa: BLE001
+            info["err"].append("ua_meta: " + str(e)[:100])
+            try:
+                await page.send(
+                    _cdp.emulation.set_user_agent_override(
+                        user_agent=win_ua, accept_language="en-US,en", platform="Win32"
+                    )
+                )
+                info["ua"] = True
+            except Exception as e2:  # noqa: BLE001
+                info["err"].append("ua: " + str(e2)[:100])
 
     async def _goto_origin(self, lane: _SolverLane, origin: str, timeout: float) -> None:
         if lane.origin == origin:
@@ -1705,15 +1879,18 @@ class _LocalEzTurnstile:
         # Fingerprint nhan dang may ao (colorDepth 16, software GL, webdriver...) de chan doan 600010.
         fp_js = """
         JSON.stringify((() => {
-            let gl = '';
+            let gl = '', glv = '';
             try {
                 const c = document.createElement('canvas');
                 const g = c.getContext('webgl');
                 if (g) {
                     const d = g.getExtension('WEBGL_debug_renderer_info');
                     gl = d ? g.getParameter(d.UNMASKED_RENDERER_WEBGL) : g.getParameter(g.RENDERER);
+                    glv = d ? g.getParameter(d.UNMASKED_VENDOR_WEBGL) : g.getParameter(g.VENDOR);
                 }
             } catch (e) { gl = 'ERR ' + e; }
+            let uad = null;
+            try { uad = navigator.userAgentData ? navigator.userAgentData.platform : null; } catch (e) {}
             return {
                 wd: !!navigator.webdriver,
                 cd: screen.colorDepth,
@@ -1721,9 +1898,14 @@ class _LocalEzTurnstile:
                 dm: navigator.deviceMemory || null,
                 hc: navigator.hardwareConcurrency || 0,
                 lang: navigator.language,
+                langs: (navigator.languages || []).slice(0, 4),
+                plat: navigator.platform || '',
+                uad: uad,
                 tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || ''),
-                gl: String(gl).slice(0, 80),
-                ua: navigator.userAgent.slice(-48)
+                gl: String(gl).slice(0, 90),
+                glv: String(glv).slice(0, 40),
+                sp: window.__tikSpoof || 0,
+                ua: navigator.userAgent.slice(-60)
             };
         })())
         """
@@ -1749,6 +1931,7 @@ class _LocalEzTurnstile:
             "fp": None,
             "evs": [],
         }
+        trace["spoof"] = getattr(self, "_spoof_info", None)
         self.last_diag = trace
         try:
             _fpr = await self._ev(page, fp_js)
@@ -2248,10 +2431,13 @@ class _PatchrightTurnstile:
         '</head><body><div class="cf-turnstile" data-sitekey="{sitekey}"{action}></div></body></html>'
     )
 
-    def __init__(self, timeout: float = 60.0, headless: bool = False, hidden: bool = True):
+    def __init__(self, timeout: float = 60.0, headless: bool = False, hidden: bool = True,
+                 spoof: str = "win", use_warp: bool = True):
         self.timeout = float(timeout)
         self.headless = bool(headless)
         self.hidden = bool(hidden) and not self.headless
+        self.spoof = _spoof_mode(spoof)
+        self.use_warp = bool(use_warp)
         self.last_ms = 0.0
         self.last_error = ""
         self.last_diag: dict = {}
@@ -2292,9 +2478,18 @@ class _PatchrightTurnstile:
                 launch_kw["channel"] = "chrome"
         except Exception:
             pass
-        if proxy:
+        px = proxy
+        if not px and self.use_warp and os.name != "nt" and _lowmem_on():
+            # Cung duong egress WARP nhu nodriver (tranh AWS datacenter IP)
             try:
-                pu = urlparse(proxy if "://" in proxy else "http://" + proxy)
+                from . import warp as _warp
+
+                px = _warp.ensure_warp()
+            except Exception:  # noqa: BLE001
+                px = None
+        if px:
+            try:
+                pu = urlparse(px if "://" in px else "http://" + px)
                 pcfg: dict = {"server": f"{pu.scheme}://{pu.hostname}" + (f":{pu.port}" if pu.port else "")}
                 if pu.username:
                     pcfg["username"] = pu.username
@@ -2358,8 +2553,34 @@ class _PatchrightTurnstile:
         try:
             pw = sync_playwright().start()
             browser = pw.chromium.launch(**launch_kw)
+            init_js = ""
+            ua_win = ""
+            if self.spoof != "off":
+                if self.spoof == "win":
+                    try:
+                        ver = str(browser.version or "").strip()
+                    except Exception:  # noqa: BLE001
+                        ver = ""
+                    if ver and ver[0].isdigit():
+                        ua_win = (
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                            "(KHTML, like Gecko) Chrome/" + ver + " Safari/537.36"
+                        )
+                    else:
+                        ua_win = _SPOOF_UA_WIN_FALLBACK
+                init_js = _spoof_js(self.spoof, ua_win)
             # Render free 0.1 CPU: thu nhỏ cửa sổ + tắt animation (spinner) để đỡ rasterize phần mềm
-            page = browser.new_page(viewport={"width": 480, "height": 260})
+            ctx_kw: dict = {"viewport": {"width": 480, "height": 260}}
+            if self.spoof == "win" and ua_win:
+                ctx_kw["user_agent"] = ua_win
+                ctx_kw["locale"] = "en-US"
+            context = browser.new_context(**ctx_kw)
+            page = context.new_page()
+            if init_js:
+                try:
+                    page.add_init_script(init_js)
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 page.emulate_media(reduced_motion="reduce")
             except Exception:
@@ -2445,10 +2666,14 @@ class TurnstileSolver:
         headless: bool = False,
         hidden: bool = True,
         workers: int = 0,
+        spoof: str = "win",
+        use_warp: bool = True,
     ):
         self.timeout = float(timeout)
         self.headless = bool(headless)
         self.hidden = bool(hidden)
+        self.spoof = _spoof_mode(spoof)
+        self.use_warp = bool(use_warp)
         w = int(workers or 0)
         self.workers = w if w > 0 else _auto_turnstile_workers()
         self.capmonster_key = (capmonster_key or "").strip()
@@ -2533,7 +2758,13 @@ class TurnstileSolver:
         self.last_ms = 0.0
         if self.backend == "patchright":
             if self._gh is None:
-                self._gh = _PatchrightTurnstile(timeout=self.timeout, headless=self.headless, hidden=self.hidden)
+                self._gh = _PatchrightTurnstile(
+                    timeout=self.timeout,
+                    headless=self.headless,
+                    hidden=self.hidden,
+                    spoof=self.spoof,
+                    use_warp=self.use_warp,
+                )
             with self._solve_sem:
                 try:
                     tok = self._gh.solve(sitekey, siteurl, action, proxy=proxy, timeout=float(timeout or self.timeout))
@@ -2564,7 +2795,12 @@ class TurnstileSolver:
                 self.backend = "ez-local"
         if self._local is None:
             self._local = _LocalEzTurnstile(
-                timeout=self.timeout, headless=self.headless, hidden=self.hidden, workers=self.workers
+                timeout=self.timeout,
+                headless=self.headless,
+                hidden=self.hidden,
+                workers=self.workers,
+                spoof=self.spoof,
+                use_warp=self.use_warp,
             )
         t0 = time.perf_counter()
         try:
@@ -2580,7 +2816,12 @@ class TurnstileSolver:
             return None
         if self._local is None:
             self._local = _LocalEzTurnstile(
-                timeout=self.timeout, headless=self.headless, hidden=self.hidden, workers=self.workers
+                timeout=self.timeout,
+                headless=self.headless,
+                hidden=self.hidden,
+                workers=self.workers,
+                spoof=self.spoof,
+                use_warp=self.use_warp,
             )
         return self._local.fetch_api_token(siteurl, float(timeout or min(self.timeout, 20.0)))
 
@@ -2600,7 +2841,12 @@ class TurnstileSolver:
             return None
         if self._local is None:
             self._local = _LocalEzTurnstile(
-                timeout=self.timeout, headless=self.headless, hidden=self.hidden, workers=self.workers
+                timeout=self.timeout,
+                headless=self.headless,
+                hidden=self.hidden,
+                workers=self.workers,
+                spoof=self.spoof,
+                use_warp=self.use_warp,
             )
         return self._local.fetch_api(
             siteurl,

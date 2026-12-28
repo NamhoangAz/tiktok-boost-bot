@@ -230,9 +230,13 @@ def _solver_headless() -> bool:
 _SOLVER_ATTEMPTS: list[str] = []
 
 
-def _make_solver():
-    """Turnstile solver dùng chung cho mọi Endpoint (auto: CapMonster -> EzSolver -> Chrome/Camoufox)."""
-    mode = (os.getenv("TIK_TURNSTILE") or "auto").strip().lower() or "auto"
+def _make_solver(mode: str | None = None, spoof: str | None = None, use_warp: bool | None = None):
+    """Turnstile solver dùng chung cho mọi Endpoint (auto: CapMonster -> EzSolver -> Chrome/Camoufox).
+
+    mode/spoof/use_warp: override cho /diag test (không đổi env Render).
+    """
+    env_mode = (os.getenv("TIK_TURNSTILE") or "auto").strip().lower() or "auto"
+    mode = (str(mode).strip().lower() if mode else env_mode) or "auto"
     _SOLVER_ATTEMPTS.clear()
     _tmo = (os.getenv("TIK_TURNSTILE_TIMEOUT") or "").strip()
     # Render free 0.15 CPU: giai Turnstile cham gap ~10 lan so voi may local -> mac dinh 60s
@@ -250,6 +254,10 @@ def _make_solver():
             and not (os.name != "nt" and bool((os.getenv("DISPLAY") or "").strip())),
             workers=int(os.getenv("TIK_TURNSTILE_WORKERS") or "0"),
         )
+        if spoof is not None:
+            kw["spoof"] = spoof
+        if use_warp is not None:
+            kw["use_warp"] = bool(use_warp)
     except Exception as e:  # noqa: BLE001
         _SOLVER_ATTEMPTS.append(f"kw: {type(e).__name__}: {e}")
         return tik_core.TurnstileSolver(mode="off")
@@ -282,8 +290,10 @@ _BG_SOLVE: dict = {"state": "idle", "test": None}
 _BG_SOLVE_LOCK = threading.Lock()
 
 
-def _bg_solve_start(sk: str, su: str, to: float) -> dict:
+def _bg_solve_start(sk: str, su: str, to: float, mode: str = "", spoof: str | None = None,
+                    use_warp: bool | None = None) -> dict:
     """Chạy solve nền để /diag trả ngay, poll được memory/tiến độ trong lúc Chrome chạy."""
+    opts = {"mode": mode, "spoof": spoof, "use_warp": use_warp}
     with _BG_SOLVE_LOCK:
         if _BG_SOLVE.get("state") == "running":
             return _bg_solve_snapshot()
@@ -297,6 +307,7 @@ def _bg_solve_start(sk: str, su: str, to: float) -> dict:
                 "to": to,
                 "pid": os.getpid(),
                 "test": None,
+                "opts": opts,
             }
         )
 
@@ -304,7 +315,7 @@ def _bg_solve_start(sk: str, su: str, to: float) -> dict:
         sol = None
         t0 = time.time()
         try:
-            sol = _make_solver()
+            sol = _make_solver(mode=(mode or None), spoof=spoof, use_warp=use_warp)
             with _BG_SOLVE_LOCK:
                 _BG_SOLVE["_sol"] = sol
             tok = sol.solve(sk, su or "https://example.com/", timeout=(to if to > 0 else None))
@@ -314,6 +325,7 @@ def _bg_solve_start(sk: str, su: str, to: float) -> dict:
                 "token_len": len(tok or ""),
                 "token_prefix": (tok or "")[:10],
                 "backend": sol.backend,
+                "opts": opts,
                 "diag": _solver_diag(sol),
             }
         except Exception as e:  # noqa: BLE001
@@ -321,6 +333,7 @@ def _bg_solve_start(sk: str, su: str, to: float) -> dict:
                 "ok": False,
                 "ms": int((time.time() - t0) * 1000),
                 "error": f"{type(e).__name__}: {e}"[:2500],
+                "opts": opts,
                 "diag": _solver_diag(sol),
             }
         finally:
@@ -372,8 +385,13 @@ def _bg_live_diag(snap: dict) -> dict:
     return snap
 
 
-def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve_to: float = 0.0, bg: bool = False) -> dict:
-    """Thông tin chẩn đoán solver Turnstile cho endpoint /diag (không chứa secret)."""
+def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve_to: float = 0.0, bg: bool = False,
+              solve_mode: str = "", solve_spoof: str | None = None, solve_warp: bool | None = None) -> dict:
+    """Thông tin chẩn đoán solver Turnstile cho endpoint /diag (không chứa secret).
+
+    solve_mode/solve_spoof/solve_warp: override backend/spoof/warp cho lần solve test
+    (vd ?be=patchright&spoof=gl&nowarp=1) — không cần sửa env Render.
+    """
     from . import tik_core as _core
 
     mode = (os.getenv("TIK_TURNSTILE") or "auto").strip().lower() or "auto"
@@ -572,17 +590,18 @@ def diag_info(probe: bool = False, solve_sk: str = "", solve_su: str = "", solve
         except Exception as e:  # noqa: BLE001
             info["browser_probe"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}
 
-    info["code_ver"] = "nd+warp10"
+    info["solve_opts"] = {"mode": solve_mode, "spoof": solve_spoof, "use_warp": solve_warp}
+    info["code_ver"] = "nd+warp11+spoof"
     info["bg_solve"] = _bg_live_diag(_bg_solve_snapshot())
-    if solve_sk and info.get("enabled") and bg:
-        info["bg_solve"] = _bg_solve_start(solve_sk, solve_su, solve_to)
+    if solve_sk and bg:
+        info["bg_solve"] = _bg_solve_start(solve_sk, solve_su, solve_to, solve_mode, solve_spoof, solve_warp)
         return info
 
     if solve_sk and info.get("enabled"):
         sol = None
         try:
             t0 = time.time()
-            sol = _make_solver()
+            sol = _make_solver(mode=(solve_mode or None), spoof=solve_spoof, use_warp=solve_warp)
             tok = sol.solve(solve_sk, solve_su or "https://example.com/", timeout=(solve_to if solve_to > 0 else None))
             info["solve_test"] = {
                 "ok": bool(tok),
