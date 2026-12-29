@@ -1,0 +1,2 @@
+# Script shell chạy trên Ubuntu VPS — luôn LF, không để git đổi sang CRLF
+*.sh text eol=lf

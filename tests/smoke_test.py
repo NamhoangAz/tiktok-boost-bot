@@ -869,9 +869,10 @@ tik_core.STOP.clear()
 
 # =====================================================================
 section("9. file deploy + tài liệu + scripts 24/7")
-for rel in ("render.yaml", "Dockerfile", "requirements.txt", ".gitignore", "README.md",
+for rel in ("render.yaml", "Dockerfile", "requirements.txt", ".gitignore", ".gitattributes", "README.md",
             "accounts.example.txt", "targets.example.txt", "scripts/start_local.ps1",
-            "scripts/watchdog.ps1", "scripts/install_autostart.ps1"):
+            "scripts/watchdog.ps1", "scripts/install_autostart.ps1",
+            "scripts/vps_setup.sh", "scripts/vps_probe.py"):
     check(f"tồn tại {rel}", (ROOT / rel).exists(), "thiếu file")
 
 ry = (ROOT / "render.yaml").read_text(encoding="utf-8")
@@ -892,6 +893,27 @@ for needle in ("render.com/deploy", "BOT_TOKEN", "ADMIN_IDS", "/healthz", "/acc 
     check(f"README có: {needle}", needle in readme, "không thấy")
 check("README không còn hướng dẫn bảng web/backup cũ",
       all(x not in readme for x in ("PANEL_TOKEN", "/backup", "/restore", "/panel", "account_daily_cap")))
+check("README có mục VPS Ubuntu (vps_setup.sh + vps_probe.py + 600010 + TIK_SWARM_URL)",
+      all(x in readme for x in ("## 17. VPS Ubuntu", "vps_setup.sh", "vps_probe.py", "600010", "TIK_SWARM_URL")))
+
+_vps_sh = (ROOT / "scripts" / "vps_setup.sh").read_text(encoding="utf-8")
+check("vps_setup.sh: cài Chrome .deb + xvfb-run + swarm_gateway + cloudflared + --serve",
+      "google-chrome-stable_current_amd64.deb" in _vps_sh and "xvfb-run" in _vps_sh
+      and "swarm_gateway.py" in _vps_sh and "cloudflared" in _vps_sh and "--serve" in _vps_sh)
+check("vps_setup.sh: shebang bash + LF (không CRLF) + gateway chạy --show, LOWMEM=0",
+      _vps_sh.startswith("#!/usr/bin/env bash") and "\r" not in _vps_sh
+      and "--show" in _vps_sh and "TIK_TURNSTILE_LOWMEM=0" in _vps_sh)
+_vps_py = (ROOT / "scripts" / "vps_probe.py").read_text(encoding="utf-8")
+try:
+    compile(_vps_py, "vps_probe.py", "exec")
+    _vps_py_ok = True
+except SyntaxError:
+    _vps_py_ok = False
+check("vps_probe.py: syntax OK + probe thật (/api/token, Turnstile, /api/search), ez-local, không WARP",
+      _vps_py_ok and "/api/token" in _vps_py and "/api/search" in _vps_py
+      and 'mode="ez"' in _vps_py and "use_warp=False" in _vps_py and "171.225.203.250" not in _vps_py)
+_gattr = (ROOT / ".gitattributes").read_text(encoding="utf-8")
+check(".gitattributes ép *.sh dùng LF", "*.sh text eol=lf" in _gattr)
 
 req = (ROOT / "requirements.txt").read_text(encoding="utf-8")
 check("requirements có requests + rich + nodriver", "requests" in req and "rich" in req and "nodriver" in req)

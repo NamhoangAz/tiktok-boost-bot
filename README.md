@@ -26,6 +26,7 @@ Bot Telegram điều khiển tăng follow / like / view TikTok qua nhiều web p
 14. [Xử lý sự cố](#14-xử-lý-sự-cố)
 15. [Relay Turnstile — giải Cloudflare từ máy operator](#15-relay-turnstile--giải-cloudflare-từ-máy-operator)
 16. [Swarm gateway — bản tinh giản của cfbot-swarm](#16-swarm-gateway--bản-tinh-giản-của-cfbot-swarm)
+17. [VPS Ubuntu — thay máy operator](#17-vps-ubuntu--thay-máy-operator)
 
 ---
 
@@ -274,6 +275,8 @@ scripts/
   deploy_render.ps1     # tạo service Render qua API (tùy chọn)
   swarm_gateway.py      # relay Turnstile + gateway gọn: /v1/fetch, /v1/turnstile/solve (nodriver), /solve /token /api (Chrome máy operator)
   relay_up.py           # bật swarm_gateway + cloudflared tunnel + đẩy relay.json lên nhánh `relay`
+  vps_setup.sh          # Ubuntu VPS: cài Chrome/Xvfb/venv + probe Turnstile (+ --serve: gateway + cloudflared)
+  vps_probe.py          # probe thật /api/token -> Turnstile -> /api/search từ IP VPS (PASS/FAIL)
 data/                    # dữ liệu runtime (gitignore)
 render.yaml / Dockerfile / requirements.txt
 legacy/                  # CLI một file bản cũ (tik.py, tik_full.py) — không dùng khi chạy bot
@@ -352,3 +355,21 @@ cloudflared tunnel --url http://127.0.0.1:8191
 | `POST /token`, `POST /api` | protocol relay | JSON same-origin từ Chrome |
 
 Phía bot: `TurnstileSolver` thêm backend `swarm` (env `TIK_SWARM_URL`); `TIK_TURNSTILE=swarm` dùng trực tiếp, `auto` trên Linux/Render chọn `swarm` khi `/healthz` trả `tik-swarm` và relay không sống; lỗi giữa chừng rơi về `ez-local` như relay. `/diag` có `env.HAS_SWARM_URL` và `swarm: {url, alive}`; `code_ver` thêm `+swarm`. Kiểm chứng offline trong `tests/smoke_test.py` (mục 2c).
+
+## 17. VPS Ubuntu — thay máy operator
+
+Được về kỹ thuật: bot và `scripts/swarm_gateway.py` là Python thuần + Chrome/nodriver, chạy nguyên trên Ubuntu (`_lowmem_linux_args`, `xvfb`, `google-chrome-stable` đều đã có trong code — cùng đường Render dùng). **Điều kiện duy nhất quyết định là IP egress của VPS**: Turnstile chặn IP datacenter (Render AWS Singapore dính `600010` sau ~6 s), VPS thường cũng là datacenter nên phải probe thật, không đoán theo nhà cung cấp. IP dân cư (máy operator, Viettel `171.225.203.250`): `/api/token` 69 ký tự ~2.7 s → Turnstile 752 ký tự ~6.0 s → `/api/search` 200 (`followers=98,292,084`) = PASS.
+
+Cấu hình gợi ý: Ubuntu 22.04/24.04 amd64, ≥1 vCPU (nên 2), RAM ≥1.5–2 GB (Chrome ~400–700 MB + bot), disk ≥5 GB.
+
+```bash
+git clone https://github.com/NamhoangAz/tiktok-boost-bot && cd tiktok-boost-bot
+bash scripts/vps_setup.sh            # apt deps + Google Chrome + venv + probe (xvfb-run, ~2-4 phút)
+# PASS -> thấy dòng "PASS: IP VPS này giải được Turnstile..." ; FAIL -> 600010 / WAF / human_check
+bash scripts/vps_setup.sh --serve    # probe lại rồi bật gateway 127.0.0.1:8791 (--show, LOWMEM=0) + cloudflared, in SWARM URL
+```
+
+- `scripts/vps_setup.sh`: cài `python3-venv xvfb fonts-liberation ...` + `google-chrome-stable_current_amd64.deb`, tạo `.venv-vps`, chạy `xvfb-run -a .venv-vps/bin/python scripts/vps_probe.py`. `--probe` = chỉ probe lại; `--serve` = sau khi PASS thì bật `swarm_gateway.py --port 8791 --allow-host tikfollowers.com --show` (cửa sổ Chrome trên Xvfb, `TIK_TURNSTILE_LOWMEM=0` vì VPS nhiều RAM) + `cloudflared tunnel --url http://127.0.0.1:8791 --no-autoupdate`, ghi `/tmp/tik-vps/{gateway.log,tunnel.log,url.txt,status.json}` và in URL `https://*.trycloudflare.com`.
+- `scripts/vps_probe.py`: đi đúng đường production, không mock — Chrome thật gọi `/api/token?scope=tools` same-origin → sitekey lấy từ header `X-Human-Check` → giải Turnstile (`action=api`, nodriver) → `POST /api/search` `{input, type: getUserDetails, tool: followers}` kèm `x-request-token` + `x-human-check`. Endpoint đọc, không đặt đơn. Exit 0 = PASS, 1 = FAIL. Chạy trực tiếp: `xvfb-run -a .venv-vps/bin/python scripts/vps_probe.py` (thêm `--skip-search` nếu chỉ muốn thử Turnstile, `--lowmem` để thử cờ giống Render).
+- Có URL VPS: đặt `TIK_SWARM_URL=https://xxx.trycloudflare.com` trên Render (env), kiểm `GET /diag` → `swarm.alive=true`; `TIK_TURNSTILE=swarm` nếu muốn ép dùng VPS (mặc định `auto`: relay PC sống thì ưu tiên relay, relay tắt → swarm). Sau đó tắt relay PC (`python -X utf8 scripts\relay_up.py --stop`) và xoá thư mục local nếu muốn.
+- Nếu probe FAIL `600010`: IP VPS bị Turnstile chặn — VPS chỉ dùng được khi cài proxy dân cư (`TIK_PROXY`), còn không thì giữ relay ở máy PC. Muốn chạy luôn bot Telegram trên VPS (thay Render): `BOT_TOKEN=... DATA_DIR=./data TIK_TURNSTILE=ez python3 -m app.main` (cùng điều kiện IP sạch; `ez` giải local bằng Chrome trên Xvfb).
